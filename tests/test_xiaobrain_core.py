@@ -771,6 +771,34 @@ class EngineTests(Base):
         self.assertEqual(len(messages), 1)
         self.assertTrue(messages[0].text.endswith("今天星期几"))
 
+    async def test_a_refusal_after_some_words_is_dropped_too(self):
+        engine, speaker, llm, store = self.engine()
+        original = llm.stream
+
+        async def stream(system, messages):
+            if len(llm.requests) == 0:
+                llm.requests.append((system, messages))
+                yield "让我想想。"
+                raise LLMRefused("declined mid-answer")
+            async for piece in original(system, messages):
+                yield piece
+
+        llm.stream = stream
+        llm.replies = ["今天星期五。"]
+        await self.run_engine(engine)
+        speaker.hear("一个中途被拒绝的问题")
+        await self.settle(engine, speaker)
+        speaker.hear("今天星期几")
+        await self.settle(engine, speaker)
+        self.assertEqual(
+            speaker.said, ["让我想想。", "这个问题我没办法回答。", "今天星期五。"]
+        )
+        turns = store.recent_turns()
+        self.assertEqual([t.meta.get("unanswered") for t in turns[:2]], ["refused"] * 2)
+        _, messages = llm.requests[1]
+        self.assertEqual([m.role for m in messages], ["user"])
+        self.assertNotIn("被拒绝", messages[0].text)
+
     async def test_speaker_connection_is_retried(self):
         engine, speaker, llm, _ = self.engine()
         speaker.fail_start = 1

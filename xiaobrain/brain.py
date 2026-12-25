@@ -289,19 +289,26 @@ class PendingReply:
         brain._answered(self.session_id)
         produced = "".join(self.produced).strip()
         text = produced if heard is None else heard.strip()
+        # A declined question is left out of later requests even when part of
+        # an answer was spoken before the refusal; a failed one only when
+        # nothing was said (what was said is then worth keeping as context).
+        dropped = failed if failed == "refused" or not text else ""
+        if dropped:
+            brain.store.mark_turn(self.question_id, unanswered=dropped)
         if not text:
-            if failed:
-                brain.store.mark_turn(self.question_id, unanswered=failed)
             return
+        meta = {
+            "interrupted": not self.finished or text != produced,
+            "model": brain.llm.model,
+            "usage": self.usage,
+        }
+        if dropped:
+            meta["unanswered"] = dropped
         brain.store.add_turn(
             self.session_id,
             "assistant",
             text,
-            meta={
-                "interrupted": not self.finished or text != produced,
-                "model": brain.llm.model,
-                "usage": self.usage,
-            },
+            meta=meta,
             label=brain.settings.assistant_name,
             tz=brain.tz,
         )
