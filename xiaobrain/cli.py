@@ -146,8 +146,17 @@ async def cmd_run(settings: Settings) -> None:
 
 
 def _ask_credentials() -> tuple[str, str]:
-    account = input("Xiaomi account (phone, email or id): ").strip()
-    return account, getpass.getpass("Xiaomi password: ")
+    try:
+        account = input("Xiaomi account (phone, email or id): ").strip()
+        password = getpass.getpass("Xiaomi password: ")
+    except EOFError:
+        raise ValueError(
+            "`xiaobrain login` asks for your Xiaomi account and password, so it "
+            "needs a terminal."
+        ) from None
+    if not account or not password:
+        raise ValueError("Both the Xiaomi account and its password are needed.")
+    return account, password
 
 
 async def cmd_login(settings: Settings, export: bool) -> None:
