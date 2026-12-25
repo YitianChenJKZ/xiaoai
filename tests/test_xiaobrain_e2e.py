@@ -34,6 +34,7 @@ from fakes.micloud import FakeMiCloud
 
 from xiaobrain import cli
 from xiaobrain.brain import Brain
+from xiaobrain.check import run_check
 from xiaobrain.config import Settings
 from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
@@ -755,6 +756,96 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(SpeakerError, "wants a verification code"):
                 await speaker.start()
             self.assertEqual(len(calls), 2)
+
+
+class CheckCommand(unittest.IsolatedAsyncioTestCase):
+    """`xiaobrain check`, the guided self-test for a real speaker."""
+
+    async def asyncSetUp(self) -> None:
+        isolate(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cloud = FakeMiCloud()
+        await self.cloud.start()
+        self.addAsyncCleanup(self.cloud.stop)
+        self.cloud.seconds_per_char = 0.01
+        self.cloud.native_seconds = 30.0
+        self.server = FakeAnthropic(
+            reply=lambda body, headers: (
+                json.dumps(
+                    {**MEMORY_UPDATE, "add": ["主人对花生过敏"]}, ensure_ascii=False
+                )
+                if is_extraction(body)
+                else "你好呀。"
+            )
+        )
+        await self.server.start()
+        self.addAsyncCleanup(self.server.stop)
+
+    async def check(self, person=None, listen_seconds=5.0, **options):
+        settings = Settings(
+            **{
+                "account": self.cloud.username,
+                "password": self.cloud.password,
+                "api_key": "test-key",
+                "api_base": self.server.base_url,
+                "data_dir": self.tmp.name,
+                "poll_interval": 0.02,
+                **options,
+            }
+        )
+        speaker = XiaomiSpeaker(settings, session=self.cloud.session())
+        speaker.pace = 0.05
+        lines: list[str] = []
+
+        def out(text: str) -> None:
+            lines.append(text)
+            if person and "Say this to the speaker now" in text:
+                asyncio.get_running_loop().call_later(0.05, person)
+
+        passed = await run_check(
+            settings, speaker, lambda: get_llm(settings), out, listen_seconds
+        )
+        return passed, "\n".join(lines)
+
+    async def test_everything_works(self):
+        passed, report = await self.check(
+            person=lambda: self.cloud.hear("给我讲个故事", "从前有座山，山里有座庙")
+        )
+        self.assertTrue(passed, report)
+        self.assertIn("Result: everything works", report)
+        self.assertEqual(report.count("      ok:"), 7, report)
+        self.assertIn("using '小爱音箱Pro', model LX06", report)
+        self.assertIn("heard '给我讲个故事'", report)
+        self.assertIn("answer types: ['TTS']", report)
+        self.assertIn("it stopped talking when paused", report)
+        self.assertIn("appeared in the history as the wake word", report)
+        self.assertIn("said '你好呀。'", report)
+        self.assertIn("it would remember: ['主人对花生过敏']", report)
+        kinds = [kind for kind, _ in self.cloud.events]
+        self.assertIn("pause", kinds)
+        self.assertIn("action", kinds)
+        self.assertEqual(self.cloud.spoken[0][:6], "你好，这是一")
+
+    async def test_problems_are_named(self):
+        # Nobody says anything, and the model key is rejected.
+        self.server.reply = {
+            "status": 401,
+            "error": {"type": "authentication_error", "message": "invalid x-api-key"},
+        }
+        passed, report = await self.check(listen_seconds=0.3)
+        self.assertFalse(passed)
+        self.assertIn("FAILED: nothing appeared in the conversation history", report)
+        self.assertIn("FAILED: Claude rejected the API key", report)
+        self.assertIn("Result: 2 part(s) failed: Hearing, Model reply.", report)
+        # The parts that do not depend on those still ran.
+        self.assertIn("[5/7] Re-opening the microphone", report)
+
+    async def test_without_a_login_it_says_what_to_do(self):
+        passed, report = await self.check(account="", password="")
+        self.assertFalse(passed)
+        self.assertIn("FAILED: No Xiaomi login yet. Run `xiaobrain login`", report)
+        self.assertIn("the other steps were skipped", report)
 
 
 class CommandLine(unittest.IsolatedAsyncioTestCase):

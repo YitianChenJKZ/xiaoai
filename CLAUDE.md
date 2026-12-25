@@ -31,7 +31,7 @@ CI runs the black, lock, `--help` and unittest steps on each Python version. The
 
 Tests are discovered with `-s tests`, so `tests/` is the import root: xiaobrain tests import helpers as `from fakes.micloud import ...`, which is why the dotted `tests.test_x.Class.method` form only works for test files that do not import `fakes`. Use `-p` / `-k` for the xiaobrain tests.
 
-Neither app can be run for real here: both need a Xiaomi account and a physical speaker. `pdm run xiaobrain chat` and `pdm run xiaobrain ask "..."` exercise the brain without a speaker (they need model credentials).
+Neither app can be run for real here: both need a Xiaomi account and a physical speaker. `pdm run xiaobrain chat` and `pdm run xiaobrain ask "..."` exercise the brain without a speaker (they need model credentials). `pdm run xiaobrain check` (`xiaobrain/check.py`) is the guided self-test a person runs next to the real speaker; it probes the assumptions the fakes cannot confirm (playback status while speaking, pause, the wake-up record) and is the first thing to ask for when something does not work on real hardware.
 
 ### Dependencies and releases
 

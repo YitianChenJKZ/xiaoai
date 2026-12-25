@@ -77,7 +77,19 @@ It lists your speakers and saves the login token to `xiaobrain-data/mi.token`.
 If you have more than one speaker, put `mi_did` or `device_name` in the
 settings (see `xiaobrain.yaml.example`).
 
-Check each half separately before running everything:
+Then let it test itself against your speaker and your model key. It needs model
+credentials: `ant auth login` or `ANTHROPIC_API_KEY` for Claude
+(ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart),
+or `OPENAI_API_KEY` together with `--provider openai`.
+
+```shell
+pdm run xiaobrain check
+```
+
+It makes the speaker say a sentence, asks you to say one to the speaker, tries
+to silence the built-in answer and to re-open the microphone, and asks the
+model for a reply. Each step reports `ok`, `check` (works, with a note) or
+`FAILED` with what to do. The same parts can also be tried one at a time:
 
 ```shell
 pdm run xiaobrain say "你好，我是 Claude"     # the speaker should say this
@@ -85,9 +97,7 @@ pdm run xiaobrain listen                      # say something; it should be prin
 pdm run xiaobrain ask "用一句话介绍你自己"     # the model answers in the terminal
 ```
 
-`ask` needs model credentials: `ant auth login` or `ANTHROPIC_API_KEY` for
-Claude (ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart).
-For OpenAI set `OPENAI_API_KEY` and put `--provider openai` before the command:
+For OpenAI put `--provider openai` before the command:
 
 ```shell
 pdm run xiaobrain --provider openai ask "用一句话介绍你自己"

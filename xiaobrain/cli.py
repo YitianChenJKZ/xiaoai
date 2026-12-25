@@ -43,6 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the login token as one line for XIAOBRAIN_MI_TOKEN",
     )
+    commands.add_parser(
+        "check", help="try each part against the real speaker and model, and report"
+    )
     commands.add_parser("devices", help="list the speakers on the account")
     commands.add_parser(
         "listen", help="print what the speaker hears, without answering"
@@ -183,6 +186,16 @@ async def cmd_login(settings: Settings, export: bool) -> None:
         if export:
             print(f"\nSet this as the secret {TOKEN_ENV} on the cloud host:\n")
             print(export_token(settings.token_path))
+    finally:
+        await speaker.close()
+
+
+async def cmd_check(settings: Settings) -> bool:
+    from xiaobrain.check import run_check
+
+    speaker = make_speaker(settings)
+    try:
+        return await run_check(settings, speaker, lambda: get_llm(settings))
     finally:
         await speaker.close()
 
@@ -337,19 +350,19 @@ def cmd_log(settings: Settings, count: int) -> None:
         store.close()
 
 
-def _run(coroutine: Any) -> None:
+def _run(coroutine: Any) -> Any:
     """Run until done; stop cleanly on Ctrl-C and on a host's SIGTERM."""
 
-    async def main() -> None:
+    async def main() -> Any:
         task = asyncio.ensure_future(coroutine)
         loop = asyncio.get_running_loop()
         with suppress(NotImplementedError):  # no signal handlers on Windows
             loop.add_signal_handler(signal.SIGTERM, task.cancel)
         with suppress(asyncio.CancelledError):
-            await task
+            return await task
 
     with suppress(KeyboardInterrupt):
-        asyncio.run(main())
+        return asyncio.run(main())
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -375,6 +388,9 @@ def main(argv: list[str] | None = None) -> None:
             _run(cmd_run(settings))
         elif command == "login":
             _run(cmd_login(settings, options.export))
+        elif command == "check":
+            if not _run(cmd_check(settings)):
+                raise SystemExit(1)
         elif command == "devices":
             _run(cmd_devices(settings))
         elif command == "listen":

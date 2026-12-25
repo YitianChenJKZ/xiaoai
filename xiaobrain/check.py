@@ -1,0 +1,307 @@
+"""`xiaobrain check`: try every part against the real speaker and model, one by one.
+
+The service rests on a handful of things only a real speaker can confirm: that
+the cloud call makes it talk, that it reports when it is talking, that a pause
+silences the built-in assistant, that what people say shows up in the account's
+history within a second or two, and that the wake-up command re-opens the
+microphone. This walks through them and says plainly which hold.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Callable
+
+from xiaobrain.brain import CONSOLIDATE_SYSTEM, MemoryUpdate
+from xiaobrain.config import Settings
+from xiaobrain.llm.base import LLM, ChatMessage, SystemBlock
+from xiaobrain.prompt import INSTRUCTIONS, MEMORY_OFF, render_user
+from xiaobrain.speaker.base import Utterance
+from xiaobrain.speaker.xiaomi import XiaomiSpeaker
+
+TEST_SENTENCE = "你好，这是一次测试。如果你听到这句话，说明我可以通过音箱说话了。"
+ASK_FOR = "小爱同学，给我讲个故事"
+OK, WARN, FAIL = "ok", "check", "FAILED"
+
+
+class Report:
+    """Collects the outcome of each step and prints it as it goes."""
+
+    def __init__(self, out: Callable[[str], None]) -> None:
+        self.out = out
+        self.failed: list[str] = []
+        self.warned: list[str] = []
+
+    def step(self, number: int, total: int, title: str) -> None:
+        self.out(f"\n[{number}/{total}] {title}")
+
+    def result(self, state: str, title: str, detail: str) -> None:
+        self.out(f"      {state}: {detail}")
+        if state == FAIL:
+            self.failed.append(title)
+        elif state == WARN:
+            self.warned.append(title)
+
+    def note(self, text: str) -> None:
+        self.out(f"      {text}")
+
+
+async def _status_timeline(
+    speaker: XiaomiSpeaker, seconds: float, pace: float
+) -> tuple[float | None, float | None]:
+    """When the speaker started and stopped reporting that it is playing."""
+    began = time.monotonic()
+    started = stopped = None
+    while time.monotonic() - began < seconds:
+        playing = await speaker.is_playing()
+        now = time.monotonic() - began
+        if playing and started is None:
+            started = now
+        if started is not None and not playing:
+            stopped = now
+            break
+        await asyncio.sleep(0.3 * pace)
+    return started, stopped
+
+
+async def _wait_for_wake_record(speaker: XiaomiSpeaker, seconds: float) -> bool:
+    """Whether the wake-up command shows up in the history as the wake word."""
+    try:
+        heard = await asyncio.wait_for(speaker.listen(), seconds)
+    except TimeoutError:
+        return False
+    return heard.text.strip("，。！？,.!? ") == speaker.settings.wake_word
+
+
+async def run_check(
+    settings: Settings,
+    speaker: XiaomiSpeaker,
+    llm_factory: Callable[[], LLM],
+    out: Callable[[str], None] = print,
+    listen_seconds: float = 60.0,
+) -> bool:
+    """Run every step. Returns True when nothing failed."""
+    report = Report(out)
+    total = 7
+    pace = speaker.pace
+    out("xiaobrain check: trying each part against your real speaker and model.")
+
+    # 1. Login and speaker selection. Without this nothing else can be tried.
+    title = "Xiaomi login and speaker"
+    report.step(1, total, title)
+    try:
+        await speaker.start()
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+        out("\nResult: the speaker cannot be reached, so the other steps were skipped.")
+        return False
+    report.result(
+        OK,
+        title,
+        f"using {speaker.device.get('name')!r}, model {speaker.hardware}, "
+        f"mi_did {speaker.did or 'unknown'}",
+    )
+
+    # 2. Speaking, and whether the speaker reports that it is talking.
+    title = "Speaking"
+    report.step(2, total, title)
+    try:
+        if speaker._tts_by_command:
+            await speaker._action(speaker._actions[0], [TEST_SENTENCE])
+            how = "MIoT action"
+        else:
+            accepted = await speaker.mina.text_to_speech(
+                speaker.device_id, TEST_SENTENCE
+            )
+            how = "cloud text-to-speech"
+            if not accepted:
+                raise RuntimeError("the speaker refused the text-to-speech request")
+        window = 20.0 * max(pace, 0.02)
+        started, stopped = await _status_timeline(speaker, window, pace)
+        if started is None:
+            report.result(
+                WARN,
+                title,
+                f"sent by {how}, but the speaker never reported that it was "
+                "talking. Did you hear the test sentence? If not, set "
+                "`tts_via: command` (or `ubus`) and run the check again. If you "
+                "did, answers will still be spoken, only the pauses between "
+                "sentences may be off.",
+            )
+        elif stopped is None:
+            report.result(
+                WARN,
+                title,
+                f"sent by {how}; it reported talking after {started:.1f} s and "
+                f"was still talking {window:g} s later",
+            )
+        else:
+            report.result(
+                OK,
+                title,
+                f"sent by {how}; it reported talking after {started:.1f} s and "
+                f"finished after {stopped:.1f} s",
+            )
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+
+    # 3. Hearing: what someone says must appear in the account's history.
+    title = "Hearing"
+    report.step(3, total, title)
+    heard: Utterance | None = None
+    listening = asyncio.create_task(speaker.listen())
+    try:
+        # The first poll only notes where the history stands; wait for it, so
+        # that only what is said from now on counts.
+        deadline = time.monotonic() + 30.0
+        while not speaker.last_poll_ms:
+            if listening.done() or time.monotonic() > deadline:
+                raise RuntimeError(
+                    "could not read the conversation history: "
+                    + (speaker.last_error or "no answer from Xiaomi")
+                )
+            await asyncio.sleep(0.05)
+        out(
+            f'      Say this to the speaker now: "{ASK_FOR}" '
+            f"(waiting up to {listen_seconds:g} s)"
+        )
+        asked = time.monotonic()
+        heard = await asyncio.wait_for(listening, listen_seconds)
+        waited = time.monotonic() - asked
+        kinds = [a.get("type") for a in heard.raw.get("answers") or []]
+        report.result(
+            OK,
+            title,
+            f"heard {heard.text!r} after {waited:.1f} s; the built-in assistant "
+            f"answered {heard.native_answer[:40]!r} (answer types: {kinds})",
+        )
+    except TimeoutError:
+        report.result(
+            FAIL,
+            title,
+            "nothing appeared in the conversation history. Check that the "
+            "speaker heard you (it should answer by itself) and that "
+            f"`hardware` is right (using {speaker.hardware}).",
+        )
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+    finally:
+        listening.cancel()
+        await asyncio.gather(listening, return_exceptions=True)
+
+    # 4. Silencing the built-in assistant while it answers.
+    title = "Silencing the built-in answer"
+    report.step(4, total, title)
+    try:
+        if heard is None:
+            report.result(WARN, title, "skipped, because nothing was heard")
+        elif not await speaker.is_playing():
+            report.result(
+                WARN,
+                title,
+                "the built-in answer had already ended, so the pause could not "
+                "be tried. Run the check again with a question that has a long "
+                "answer.",
+            )
+        else:
+            await speaker.mina.player_pause(speaker.device_id)
+            await asyncio.sleep(1.0 * pace)
+            if await speaker.is_playing():
+                report.result(
+                    FAIL,
+                    title,
+                    "the speaker kept talking after the pause command. The "
+                    "model's answer would talk over the built-in one.",
+                )
+            else:
+                report.result(OK, title, "it stopped talking when paused")
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+
+    # 5. Re-opening the microphone, which lets follow-ups skip the wake word.
+    title = "Re-opening the microphone"
+    report.step(5, total, title)
+    try:
+        await speaker.wake()
+        seen = await _wait_for_wake_record(speaker, 8.0 * max(pace, 0.05))
+        note = (
+            "its wake-up appeared in the history as the wake word, as expected"
+            if seen
+            else "the command was accepted; no wake-word entry appeared in the "
+            "history, which is fine"
+        )
+        report.result(OK, title, f"the speaker should have chimed just now; {note}")
+    except Exception as error:
+        report.result(
+            WARN,
+            title,
+            f"{error}. Follow-up questions will need the wake word; set "
+            "`continuous: false` to stop trying.",
+        )
+
+    # 6 and 7. The model: a spoken reply, then a memory extraction.
+    title = "Model reply"
+    report.step(6, total, title)
+    llm: LLM | None = None
+    try:
+        llm = llm_factory()
+        system = [
+            SystemBlock(
+                INSTRUCTIONS.format(name=settings.assistant_name) + "\n\n" + MEMORY_OFF
+            )
+        ]
+        question = render_user("用一句话跟我打个招呼", int(time.time() * 1000), None)
+        began = time.monotonic()
+        first = None
+        text = ""
+        async for delta in llm.stream(system, [ChatMessage("user", question)]):
+            if first is None:
+                first = time.monotonic() - began
+            text += delta
+        report.result(
+            OK,
+            title,
+            f"{llm.last_usage.get('served_by') or llm.model} said {text.strip()!r}; "
+            f"first words after {first:.1f} s, done after "
+            f"{time.monotonic() - began:.1f} s",
+        )
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+        replied = False
+    else:
+        replied = True
+
+    title = "Memory extraction"
+    report.step(7, total, title)
+    try:
+        if llm is None or not replied:
+            # The same cause would fail again; one report of it is enough.
+            report.result(WARN, title, "skipped, because the model did not answer")
+        else:
+            update = await llm.extract(
+                CONSOLIDATE_SYSTEM,
+                "<existing_memory>\n(empty)\n</existing_memory>\n\n<conversation>\n"
+                "Person: [2026-01-02 09:00 Friday] 记住我对花生过敏\n"
+                f"{settings.assistant_name}: 好的，我记住了。\n</conversation>",
+                MemoryUpdate,
+            )
+            report.result(OK, title, f"it would remember: {update.add}")
+    except Exception as error:
+        report.result(FAIL, title, str(error))
+    finally:
+        if llm is not None:
+            await llm.close()
+
+    if report.failed:
+        out(
+            f"\nResult: {len(report.failed)} part(s) failed: {', '.join(report.failed)}."
+        )
+    elif report.warned:
+        out(
+            f"\nResult: nothing failed; look at the notes for: "
+            f"{', '.join(report.warned)}."
+        )
+    else:
+        out("\nResult: everything works. Start the service with: xiaobrain run")
+    return not report.failed
