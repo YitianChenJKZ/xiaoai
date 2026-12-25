@@ -5,9 +5,10 @@ and secrets in SSM Parameter Store, and memory on its own encrypted disk.
 Nothing is reachable from the internet: you open the admin page through an SSM
 tunnel.
 
-This template passes `cfn-lint` and its start-up script was exercised with
-stand-in commands, but it has not been deployed to a real AWS account from this
-repository's test setup. Treat the first deployment as the test.
+This template passes `cfn-lint`, and the repository's tests run its start-up
+script with stand-in commands (`tests/test_xiaobrain_deploy.py`), but it has not
+been deployed to a real AWS account from this repository's test setup. Treat
+the first deployment as the test.
 
 Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 12 GB of disk and
 the public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough
@@ -54,10 +55,13 @@ The model key:
 read -rs VALUE && aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/ANTHROPIC_API_KEY --value "$VALUE"
 ```
 
-The Xiaomi login. Paste the output of `pdm run xiaobrain login --export`:
+The Xiaomi login, after `pdm run xiaobrain login` has saved it on your computer.
+This stores the same line that `xiaobrain login --export` prints, taken from the
+token file, because a terminal cuts a line this long short when it is pasted at
+a prompt (after 1,024 characters on macOS):
 
 ```shell
-read -rs VALUE && aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/XIAOBRAIN_MI_TOKEN --value "$VALUE"
+aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/XIAOBRAIN_MI_TOKEN --value "$(base64 < xiaobrain-data/mi.token | tr -d '\n')"
 ```
 
 A password of your choice for the admin page:
@@ -73,7 +77,11 @@ aws ssm put-parameter --region "$REGION" --type String --overwrite --name /xiaob
 ```
 
 Any other setting can be added the same way, for example
-`/xiaobrain/XIAOBRAIN_PERSONA` or `/xiaobrain/XIAOBRAIN_MODEL`.
+`/xiaobrain/XIAOBRAIN_PERSONA` or `/xiaobrain/XIAOBRAIN_MODEL`. A value may run
+over several lines (a persona, or `XIAOBRAIN_NATIVE_PATTERNS` with one pattern
+on each line). Parameters whose names are not settings of xiaobrain or of the
+model SDKs (`XIAOBRAIN_…`, `ANTHROPIC_…`, `OPENAI_…`, `MI_USER`, `MI_PASS`,
+`MI_DID`) are ignored.
 
 ## 3. Deploy
 
@@ -117,9 +125,19 @@ It fetches the image and every parameter again:
 aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE" --document-name AWS-RunShellScript --parameters '{"commands":["systemctl restart xiaobrain"]}'
 ```
 
+The new settings are checked before the running container is replaced. If one
+of them has a mistake in it, or the parameters or the image cannot be fetched,
+the container that was running comes back with the settings it had, and the
+start is tried again every minute until it works. The reason is in the log of
+the start-up itself:
+
+```shell
+aws ssm start-session --region "$REGION" --target "$INSTANCE" --document-name AWS-StartInteractiveCommand --parameters '{"command":["sudo journalctl -u xiaobrain -n 50 --no-pager"]}'
+```
+
 If the Xiaomi login expires (the admin page status says so), run
-`xiaobrain login --export` at home, store the new `XIAOBRAIN_MI_TOKEN` as in
-step 2, and restart the service. A changed secret replaces the old token.
+`xiaobrain login` at home, store the new `XIAOBRAIN_MI_TOKEN` as in step 2, and
+restart the service. A changed secret replaces the old token.
 
 ## Where the memory lives
 

@@ -16,7 +16,7 @@ from xiaobrain.prompt import (
     get_timezone,
     render_user,
 )
-from xiaobrain.store import Session, Store, now_ms
+from xiaobrain.store import Session, Store, Turn, now_ms
 from xiaobrain.text import speech_chunks
 
 log = logging.getLogger("xiaobrain.brain")
@@ -71,6 +71,8 @@ class Brain:
         #: Sessions with an answer still being spoken; they are not distilled yet.
         self._answering: dict[int, int] = {}
         self._distilling = asyncio.Lock()
+        #: Requests the provider declined in a row, per session.
+        self._refusals: dict[int, int] = {}
 
     @property
     def idle_ms(self) -> int:
@@ -105,7 +107,33 @@ class Brain:
         turns = self.store.session_turns(session_id, self.settings.history_messages)
         self._answering[session_id] = self._answering.get(session_id, 0) + 1
         messages = build_messages(turns, self.tz)
-        return PendingReply(self, session_id, question, system, messages)
+        carried, suspects = _unsettled(turns)
+        return PendingReply(
+            self, session_id, question, system, messages, carried, suspects
+        )
+
+    def _declined(self, pending: PendingReply) -> None:
+        """The provider declined ``pending``'s request: do not send it again.
+
+        A declined question that stayed in the conversation would be sent along
+        with every later one, and each of those would be declined in turn.
+        """
+        for turn_id in pending.carried:
+            self.store.mark_turn(turn_id, unanswered="refused")
+        # Exchanges cut short just before it are not replayed either. Unlike
+        # the declined question they stay part of what memory is made from.
+        aside = list(pending.suspects)
+        count = self._refusals.get(pending.session_id, 0) + 1
+        self._refusals[pending.session_id] = count
+        if count >= 2:
+            # Twice in a row: it is the conversation so far, not the question.
+            log.warning(
+                "The provider declined twice in a row; the conversation starts "
+                "afresh (what was said stays in the log and counts for memory)."
+            )
+            aside = [turn.id for turn in self.store.session_turns(pending.session_id)]
+        for turn_id in aside:
+            self.store.mark_turn(turn_id, set_aside=True)
 
     def _answered(self, session_id: int) -> None:
         left = self._answering.get(session_id, 0) - 1
@@ -142,21 +170,41 @@ class Brain:
         ``force`` also takes sessions that are still within the idle window, but
         never one whose answer is still being spoken.
         """
+        return (await self.distill(force))["distilled"]
+
+    async def distill(self, force: bool = False) -> dict[str, Any]:
+        """Like ``consolidate_due``, and says what happened to the sessions left.
+
+        ``failed`` counts sessions the model could not distill (the reason is in
+        the log); ``in_use`` those left alone because the conversation is still
+        going on. Neither is counted while memory is switched off.
+        """
+        report = {
+            "memory_enabled": self.settings.memory_enabled,
+            "distilled": 0,
+            "failed": 0,
+            "in_use": 0,
+        }
         if not self.settings.memory_enabled:
-            return 0  # sessions stay as they are, for the day memory is enabled
+            return report  # sessions stay as they are, for the day it is enabled
         async with self._distilling:  # two runs would save each memory twice
             cutoff = now_ms() + 1 if force else now_ms() - self.idle_ms
-            done = 0
             for session in self.store.sessions_to_consolidate(cutoff):
                 if session.id in self._answering:
+                    report["in_use"] += 1
                     continue
                 if self._failed.get(session.id, 0) >= 3 and not force:
+                    report["failed"] += 1
                     continue
                 try:
-                    done += await self.consolidate(session)
+                    if await self.consolidate(session):
+                        report["distilled"] += 1
+                    else:
+                        report["in_use"] += 1
                 except Exception as error:
                     # Counted whatever it is, so one bad session is parked after
                     # three tries instead of being retried forever.
+                    report["failed"] += 1
                     self._failed[session.id] = self._failed.get(session.id, 0) + 1
                     if isinstance(error, LLMError):
                         log.warning(
@@ -164,7 +212,7 @@ class Brain:
                         )
                     else:
                         log.exception("Could not distill session %s", session.id)
-            return done
+        return report
 
     async def consolidate(self, session: Session) -> bool:
         """Distill one session. False when it was left for a later run."""
@@ -183,6 +231,11 @@ class Brain:
             else:
                 cut = " [interrupted]" if turn.meta.get("interrupted") else ""
                 lines.append(f"{self.settings.assistant_name}: {turn.text}{cut}")
+        if not lines:
+            # Every question failed or was declined: there is nothing to learn,
+            # and a summary of nothing would only crowd out the real ones.
+            self.store.finish_session(session.id, "")
+            return True
         prompt = (
             f"<existing_memory>\n{known}\n</existing_memory>\n\n"
             "<conversation>\n" + "\n".join(lines) + "\n</conversation>\n\n"
@@ -202,13 +255,23 @@ class Brain:
             )
             return False
 
-        valid = {m.id for m in existing}
-        texts = {m.text for m in existing}
+        # Memories the owner edited or removed while the model was working
+        # are left as the owner made them.
+        before = {m.id: (m.updated_ms, m.text) for m in existing}
+        now = {m.id: m for m in self.store.memories()}
+        untouched = {
+            i for i, m in now.items() if before.get(i) == (m.updated_ms, m.text)
+        }
+        texts = {m.text for m in now.values()}
         for memory_id in update.remove:
-            if memory_id in valid:
+            if memory_id in untouched:
                 self.store.remove_memory(memory_id)
         for edit in update.update:
-            if edit.id in valid and edit.id not in update.remove and edit.text.strip():
+            if (
+                edit.id in untouched
+                and edit.id not in update.remove
+                and edit.text.strip()
+            ):
                 self.store.update_memory(edit.id, edit.text)
         for text in update.add:
             text = text.strip()
@@ -236,6 +299,27 @@ class Brain:
             await asyncio.sleep(interval)
 
 
+def _unsettled(turns: list[Turn]) -> tuple[list[int], list[int]]:
+    """The turns a refusal of the request built from ``turns`` points at.
+
+    First the questions in the final message: the new one, and any before it
+    that never got an answer. Then the exchanges cut short just before those,
+    whose answers might have ended in a refusal had they been left to finish.
+    """
+    carried: list[int] = []
+    suspects: list[int] = []
+    for turn in reversed(turns):
+        if turn.meta.get("unanswered") or turn.meta.get("set_aside"):
+            continue
+        if turn.role == "user":
+            (suspects if suspects else carried).append(turn.id)
+        elif turn.meta.get("interrupted"):
+            suspects.append(turn.id)
+        else:
+            break
+    return carried, suspects
+
+
 class PendingReply:
     """One answer in progress.
 
@@ -251,14 +335,22 @@ class PendingReply:
         question_id: int,
         system: list[SystemBlock],
         messages: list[ChatMessage],
+        carried: list[int] | None = None,
+        suspects: list[int] | None = None,
     ) -> None:
         self.brain = brain
         self.session_id = session_id
         self.question_id = question_id
         self.system = system
         self.messages = messages
+        #: Ids of the questions sent together in the final message, and of the
+        #: exchanges cut short just before them (see ``_unsettled``).
+        self.carried = carried or [question_id]
+        self.suspects = suspects or []
         self.produced: list[str] = []
         self.finished = False
+        #: Set when the provider declined, whoever gets to hear of it.
+        self.refused = False
         #: Token usage of this reply; empty when the stream never completed.
         self.usage: dict[str, Any] = {}
         self._committed = False
@@ -266,9 +358,15 @@ class PendingReply:
     async def pieces(self) -> AsyncIterator[str]:
         """The reply, regrouped into pieces that are ready to be spoken."""
         llm = self.brain.llm
-        async for piece in speech_chunks(llm.stream(self.system, self.messages)):
-            self.produced.append(piece)
-            yield piece
+        try:
+            async for piece in speech_chunks(llm.stream(self.system, self.messages)):
+                self.produced.append(piece)
+                yield piece
+        except LLMRefused:
+            # Remembered here because the caller may be cancelled (someone
+            # talked over the answer) before it reads the error.
+            self.refused = True
+            raise
         # Read at once: the backend is shared with memory distillation, whose
         # next request would overwrite it.
         self.usage = dict(llm.last_usage)
@@ -287,14 +385,21 @@ class PendingReply:
         self._committed = True
         brain = self.brain
         brain._answered(self.session_id)
+        if self.refused:
+            failed = "refused"
         produced = "".join(self.produced).strip()
         text = produced if heard is None else heard.strip()
-        # A declined question is left out of later requests even when part of
-        # an answer was spoken before the refusal; a failed one only when
-        # nothing was said (what was said is then worth keeping as context).
+        # A declined request is left out of later requests even when part of
+        # an answer was spoken before the refusal, and with it every question
+        # it carried. A failed one only when nothing was said (what was said
+        # is then worth keeping as context).
         dropped = failed if failed == "refused" or not text else ""
-        if dropped:
+        if dropped == "refused":
+            brain._declined(self)
+        elif dropped:
             brain.store.mark_turn(self.question_id, unanswered=dropped)
+        elif self.finished:
+            brain._refusals.pop(self.session_id, None)  # the provider answered
         if not text:
             return
         meta = {

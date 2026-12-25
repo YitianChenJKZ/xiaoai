@@ -28,8 +28,12 @@ class Speaker(abc.ABC):
         """Wait for the next new utterance."""
 
     @abc.abstractmethod
-    async def say(self, text: str) -> None:
-        """Speak ``text`` and return once it has been spoken."""
+    async def say(self, text: str) -> bool | None:
+        """Speak ``text`` and return once it has been spoken.
+
+        ``False`` means there was nothing in it to say (for a voice: only a
+        link or marks), so that silence is not taken for an answer.
+        """
 
     @abc.abstractmethod
     async def interrupt(self) -> None:

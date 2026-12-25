@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from fakes.pdf import tiny_pdf
+from fakes.pdf import locked_pdf, tiny_pdf
 
 from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
 from xiaobrain.config import Settings
@@ -19,6 +22,8 @@ from xiaobrain.prompt import build_messages, build_system
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import DocumentTooLarge, Store, now_ms
 from xiaobrain.text import estimate_tokens, for_speech, speech_chunks, speech_seconds
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class FakeLLM(LLM):
@@ -79,13 +84,16 @@ class FakeSpeaker(Speaker):
     async def listen(self) -> Utterance:
         return await self.queue.get()
 
-    async def say(self, text: str) -> None:
+    async def say(self, text: str) -> bool:
+        if not for_speech(text):
+            return False  # as the real speaker: nothing in it for a voice
         self.events.append(("say", text))
         self.saying = text
         try:
             await asyncio.sleep(self.say_seconds)
         finally:
             self.saying = ""
+        return True
 
     async def interrupt(self) -> None:
         self.events.append(("interrupt", ""))
@@ -164,25 +172,118 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.keywords, ["请", "帮我"])
             self.assertEqual(settings.max_tokens, 7)
             self.assertEqual(settings.hardware, "LX06")
-            # YAML reads unquoted digits and `off` as a number and a boolean.
-            path.write_text("mi_did: 123456789\nsession_idle_minutes: 3\n")
-            typed = Settings.load(path, env={})
-            self.assertEqual(
-                (typed.mi_did, typed.session_idle_minutes), ("123456789", 3.0)
-            )
-            for bad in (
-                "admin_token: off\n",
-                "continuous: 'yes'\n",
-                "max_tokens: many\n",
-            ):
-                path.write_text(bad)
-                with self.assertRaisesRegex(ValueError, "wrong type"):
-                    Settings.load(path, env={})
             path.write_text("no_such_setting: 1\n")
             with self.assertRaises(ValueError):
                 Settings.load(path, env={})
             with self.assertRaises(ValueError):
                 Settings.load(None, env={"XIAOBRAIN_CONTINUOUS": "maybe"})
+
+    def test_a_settings_file_keeps_what_was_typed(self):
+        # YAML reads these as the numbers 394, 42798 and 8613800138000. A token,
+        # a password and a phone number must stay what was typed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.yaml"
+            path.write_text(
+                "admin_token: 0612\n"
+                "password: 00123456\n"
+                "account: +8613800138000\n"
+                "mi_did: 123456789\n"
+                "device_name: 2024-01-01\n"
+                "wake_word: 12:30\n"
+                "continuous: off\n"
+                "mute_native: Yes\n"
+                "memory_enabled: 'no'\n"
+                "max_tokens: '100'\n"
+                "history_messages: 1_000\n"
+                "session_idle_minutes: 3\n"
+                "keywords: 嘿\n"
+                "native_patterns: ['^(开灯|关灯)$', '音量.{0,4}大', 110]\n"
+                "persona: |\n  第一行\n  第二行\n"
+                "hardware: ~\n"
+                "timezone:\n"
+                "effort: default\n",
+                encoding="utf-8",
+            )
+            typed = Settings.load(path, env={})
+            self.assertEqual(
+                (typed.admin_token, typed.password, typed.account, typed.mi_did),
+                ("0612", "00123456", "+8613800138000", "123456789"),
+            )
+            self.assertEqual(
+                (typed.device_name, typed.wake_word), ("2024-01-01", "12:30")
+            )
+            self.assertEqual(
+                (typed.continuous, typed.mute_native, typed.memory_enabled),
+                (False, True, False),
+            )
+            self.assertEqual((typed.max_tokens, typed.history_messages), (100, 1000))
+            self.assertEqual(typed.session_idle_minutes, 3.0)
+            self.assertEqual(typed.keywords, ["嘿"])
+            self.assertEqual(
+                typed.native_patterns, ["^(开灯|关灯)$", "音量.{0,4}大", "110"]
+            )
+            self.assertEqual(typed.persona, "第一行\n第二行\n")
+            self.assertEqual((typed.hardware, typed.timezone), ("", ""))
+            # `default` leaves the effort to the provider; nothing is sent.
+            self.assertEqual(typed.effort, "")
+            mistakes = {
+                # Not the token "off": that would open the page to a guess.
+                "admin_token: off\n": "`admin_token`: 'off' reads as true or false",
+                "device_name: yes\n": "`device_name`: 'yes' reads as true or false",
+                "continuous: maybe\n": "`continuous`: expected true or false",
+                "continuous: 1\n": "`continuous`: expected true or false",
+                "max_tokens: many\n": "`max_tokens`: expected a number",
+                "max_tokens: 1.5\n": "`max_tokens`: expected a whole number",
+                "reply_timeout: soon\n": "`reply_timeout`: expected a number",
+                "reply_timeout: .nan\n": "reply_timeout must be a positive",
+                "history_messages: 0\n": "history_messages must be at least 1",
+                "keywords: {a: b}\n": "`keywords`: expected text, or a list",
+                "keywords: [请, [问]]\n": "`keywords`: expected text, or a list",
+                "persona: [a, b]\n": "`persona`: expected text",
+                "yes: 1\nfoo: [1]\n": "unknown settings \\['foo', 'yes'\\]",
+                "? [a, b]\n: c\n": "cannot be read as settings",
+                "provider: [claude\n": "cannot be read as settings",
+                "- just\n- a list\n": "expected a mapping",
+            }
+            for text, message in mistakes.items():
+                path.write_text(text, encoding="utf-8")
+                with self.subTest(text), self.assertRaisesRegex(ValueError, message):
+                    Settings.load(path, env={})
+            # JSON has types of its own, and they are respected.
+            path = Path(tmp) / "c.json"
+            path.write_text(
+                '{"mi_did": 123456789, "continuous": false, "max_tokens": 100,'
+                ' "session_idle_minutes": 3, "keywords": ["嘿"], "admin_token": "0612"}',
+                encoding="utf-8",
+            )
+            typed = Settings.load(path, env={})
+            self.assertEqual(
+                (typed.mi_did, typed.continuous, typed.max_tokens, typed.admin_token),
+                ("123456789", False, 100, "0612"),
+            )
+            self.assertEqual(
+                (typed.session_idle_minutes, typed.keywords), (3.0, ["嘿"])
+            )
+            for text in (
+                '{"admin_token": true}',
+                '{"admin_token": 1.5}',
+                '{"max_tokens": "many"}',
+                "{broken",
+            ):
+                path.write_text(text)
+                with self.subTest(text), self.assertRaises(ValueError):
+                    Settings.load(path, env={})
+
+    def test_the_example_file_lists_every_setting(self):
+        example = (ROOT / "xiaobrain.yaml.example").read_text(encoding="utf-8")
+        listed = set(re.findall(r"(?m)^#? ?([a-z_]+):", example))
+        self.assertEqual(listed, {f.name for f in dataclasses.fields(Settings)})
+        loaded = Settings.load(ROOT / "xiaobrain.yaml.example", env={})
+        self.assertEqual(
+            (loaded.provider, loaded.timezone, loaded.continuous, loaded.admin_port),
+            ("claude", "Asia/Shanghai", True, 8080),
+        )
+        self.assertEqual(loaded.keywords, ["请问", "请", "帮我"])
 
     def test_environment_values(self):
         def load(**env):
@@ -228,16 +329,18 @@ class SettingsTests(unittest.TestCase):
                 "native_patterns: .* not a valid",
             ),
             "port": ({"admin_port": 70000}, "admin_port must be 0 to 65535"),
-            "timeout": ({"reply_timeout": 0}, "must be positive"),
+            "timeout": ({"reply_timeout": 0}, "reply_timeout must be a positive"),
+            "endless": ({"poll_interval": float("inf")}, "poll_interval must be"),
+            "budget": ({"document_token_budget": -1}, "must be at least 0"),
             # A key from a settings file outranks the SDK's own variable, so a
             # provider switched on the command line must not get the other's key.
             "claude key to openai": (
                 {"provider": "openai", "api_key": "sk-ant-abc"},
-                "looks like a key for claude",
+                "a key for claude",
             ),
             "openai key to claude": (
                 {"provider": "claude", "api_key": "sk-proj-abc"},
-                "looks like a key for openai",
+                "a key for openai",
             ),
         }
         for label, (options, message) in mistakes.items():
@@ -246,6 +349,11 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(Settings(timezone="Europe/London").timezone, "Europe/London")
         self.assertEqual(Settings(api_key="sk-ant-abc").api_key, "sk-ant-abc")
         self.assertEqual(Settings(api_key="test").api_key, "test")
+        # A gateway in front of the provider hands out keys of its own, which
+        # look like anything; only an unmistakable key without `api_base` counts.
+        self.assertEqual(Settings(api_key="sk-gateway-1").api_key, "sk-gateway-1")
+        relayed = Settings(api_key="sk-proj-abc", api_base="https://gateway.example")
+        self.assertEqual(relayed.api_key, "sk-proj-abc")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "broken.yaml"
             path.write_text("provider: [claude\n")
@@ -279,6 +387,62 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
         number = "x" * 58 + " 1,000 and more"
         self.assertEqual(await self.chunks([number]), [number])
 
+    async def test_chunks_follow_the_stream(self):
+        hotel = "The total for three nights at the hotel with breakfast included comes to 1,"
+        party = "这个活动从今天上午九点开始一直持续到晚上很晚的时候大概会到11:"
+        streams = {
+            # The rest of a number may still be on its way.
+            "number at the end of a chunk": (
+                [hotel, "250 dollars."],
+                [hotel + "250 dollars."],
+            ),
+            "time at the end of a chunk": (
+                [party, "30 结束。"],
+                [party + "30 结束。"],
+            ),
+            # A question mark inside a link is not the end of a sentence.
+            "query string": (
+                ["官网是https://x.y/a?b=1&c=2。好的。"],
+                ["官网是https://x.y/a?b=1&c=2。好的。"],
+            ),
+            "link split by the stream": (
+                ["see http://a.b/c?", "d=1 for more. Done!"],
+                ["see http://a.b/c?d=1 for more. Done!"],
+            ),
+            "a real question": (["Really?", " Yes."], ["Really?", " Yes."]),
+            "ascii marks in chinese": (
+                ["真的吗?我", "不知道!好吧"],
+                ["真的吗?", "我不知道!", "好吧"],
+            ),
+        }
+        for label, (deltas, pieces) in streams.items():
+            with self.subTest(label):
+                self.assertEqual(await self.chunks(deltas), pieces)
+        # Text without any punctuation still reaches the speaker in pieces.
+        endless = "字" * 700
+        pieces = await self.chunks([endless])
+        self.assertEqual("".join(pieces), endless)
+        self.assertGreater(len(pieces), 2)
+        self.assertLessEqual(max(map(len, pieces)), 240)
+        words = "word " * 200
+        pieces = await self.chunks([words])
+        self.assertEqual("".join(pieces), words)
+        self.assertTrue(all(piece.endswith(" ") for piece in pieces))
+        # A gateway that does not stream delivers the whole reply at once: it
+        # still reaches the speaker a few sentences at a time.
+        reply = (
+            "今天的安排是这样的，上午去看牙医。下午三点半接孩子！晚上吃饺子，好吗？"
+            * 60
+        )
+        pieces = await self.chunks([reply])
+        self.assertEqual("".join(pieces), reply)
+        self.assertLessEqual(max(map(len, pieces)), 240)
+        self.assertTrue(all(piece[-1] in "。！？" for piece in pieces))
+        # ... and quickly, also when it is nothing but question marks in a link.
+        start = time.perf_counter()
+        await self.chunks(["http://a/" + "??" * 20_000])
+        self.assertLess(time.perf_counter() - start, 3.0)
+
     def test_cleaning_and_estimates(self):
         self.assertEqual(
             for_speech("**你好**，看 [这里](https://x.y/z)\n- 第一\n- 第二 `code`"),
@@ -295,11 +459,43 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             "官网是https://www.mi.com，上面有说明书。": "官网是，上面有说明书。",
             "C# 和 snake_case 都保留": "C# 和 snake_case 都保留",
             "# 标题\n> 引用\n1. 第一步\n2. 第二步": "标题，引用，第一步，第二步",
+            # A list is not a product, and a star next to Chinese is emphasis.
+            "* 鸡蛋 2\n* 3 勺糖": "鸡蛋 2，3 勺糖",
+            "重点是*这个*词": "重点是这个词",
+            "a*b 和 3 * 4": "a*b 和 3乘以4",
+            # A table is read cell by cell; its rule and other rules say nothing.
+            "| 名称 | 价格 |\n| --- | --- |\n| 苹果 | 3元 |": "名称，价格，苹果，3元",
+            "第一段\n\n---\n\n第二段": "第一段，第二段",
+            "温度是 -5 ~ 3 度": "温度是 -5到3 度",
+            "Line one\nLine two": "Line one, Line two",
+            "https://only.a/link": "",
         }
         for written, heard in spoken.items():
             with self.subTest(written):
                 self.assertEqual(for_speech(written), heard)
         self.assertAlmostEqual(speech_seconds("你好世界你好世界一"), 2.0)
+
+    def test_cleaning_stays_quick_on_odd_text(self):
+        # It runs on the loop that is listening to the speaker, so no input may
+        # make it crawl: each of these took minutes with unbounded patterns.
+        odd = {
+            "spaces": "a" + " " * 200_000 + "b",
+            "brackets": "[" * 100_000,
+            "stars": "**a " * 50_000,
+            "ticks": "`" * 200_000,
+            "pipes": "|" * 200_000,
+            "dashes": "-" * 200_000 + "x",
+            "links": "[a](" * 50_000,
+            "strikes": "~~a " * 50_000,
+            "emphasis": " *a" * 60_000,
+        }
+        for label, text in odd.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                for_speech(text)
+                self.assertLess(time.perf_counter() - start, 3.0)
+
+    def test_estimates(self):
         self.assertEqual(estimate_tokens("你好"), 2)
         self.assertEqual(estimate_tokens("abcdefgh"), 2)
 
@@ -322,6 +518,25 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(label):
                 with self.assertRaisesRegex(NotADocument, message):
                     document_text(data)
+
+    def test_protected_pdfs(self):
+        # Statements, forms and manuals are often encrypted only against
+        # printing or copying and open without a password.
+        for algorithm in ("RC4-128", "AES-256"):
+            with self.subTest(algorithm):
+                self.assertEqual(
+                    document_text(locked_pdf("Bins go out on Tuesday", "", algorithm)),
+                    "Bins go out on Tuesday",
+                )
+                with self.assertRaisesRegex(NotADocument, "needs a password"):
+                    document_text(locked_pdf("Secret", "hunter2", algorithm))
+
+    def test_reading_stops_when_a_pdf_holds_too_much(self):
+        # A small file can expand into more text than any budget allows.
+        pdf = tiny_pdf("x" * 400)
+        self.assertEqual(len(document_text(pdf, max_chars=400)), 400)
+        with self.assertRaisesRegex(NotADocument, "more text than can be kept"):
+            document_text(pdf, max_chars=399)
 
 
 class StoreTests(Base):
@@ -511,6 +726,159 @@ class BrainTests(Base):
         self.assertEqual(llm.extractions, [])
         self.assertFalse(store.get_session(1).consolidated)
 
+    async def test_a_declined_question_is_not_sent_again(self):
+        _, store, llm, brain = self.make()
+        await brain.ask("今天星期几")
+        # Talked over before the provider got as far as declining it.
+        brain.begin("一个会被拒绝的问题").commit(heard="")
+        llm.replies = [LLMRefused("declined")]
+        with self.assertRaises(LLMRefused):
+            await brain.ask("算了，明天呢")
+        _, declined = llm.requests[-1]
+        self.assertIn("一个会被拒绝的问题", declined[-1].text)
+        self.assertIn("算了，明天呢", declined[-1].text)
+        # Either may have been the reason, so neither is sent again; what was
+        # answered before stays.
+        await brain.ask("你好")
+        _, messages = llm.requests[-1]
+        self.assertEqual([m.role for m in messages], ["user", "assistant", "user"])
+        self.assertTrue(messages[0].text.endswith("今天星期几"))
+        self.assertTrue(messages[2].text.endswith("你好"))
+        marks = {t.text: t.meta.get("unanswered") for t in store.recent_turns()}
+        self.assertEqual(
+            (marks["一个会被拒绝的问题"], marks["算了，明天呢"], marks["你好"]),
+            ("refused", "refused", None),
+        )
+
+    async def test_an_answer_cut_short_before_a_refusal_is_set_aside(self):
+        _, store, llm, brain = self.make()
+        await brain.ask("今天星期几")
+        cut = brain.begin("讲讲那件事")
+        async for _ in cut.pieces():
+            break
+        cut.commit(heard="好的")  # the first words were heard, then: talked over
+        llm.replies = [LLMRefused("declined")]
+        with self.assertRaises(LLMRefused):
+            await brain.ask("接着说")
+        await brain.ask("你好")
+        sent = " ".join(m.text for m in llm.requests[-1][1])
+        self.assertIn("今天星期几", sent)
+        self.assertNotIn("讲讲那件事", sent)
+        self.assertNotIn("接着说", sent)
+        # Only the declined question is marked. The exchange before it is
+        # merely not replayed: it still counts for memory.
+        marks = {t.text: t.meta.get("unanswered") for t in store.recent_turns()}
+        self.assertEqual((marks["接着说"], marks["讲讲那件事"]), ("refused", None))
+        # It is written on the turns, so a restart does not bring them back.
+        llm.replies = []
+        restarted = Brain(brain.settings, store, llm)
+        await restarted.ask("还在吗")
+        self.assertNotIn("讲讲那件事", " ".join(m.text for m in llm.requests[-1][1]))
+        llm.update = MemoryUpdate(summary="s", add=[], update=[], remove=[])
+        await brain.consolidate_due(force=True)
+        self.assertIn("讲讲那件事", llm.extractions[-1][1])
+        self.assertNotIn("接着说", llm.extractions[-1][1])
+
+    async def test_two_refusals_in_a_row_start_the_conversation_afresh(self):
+        _, store, llm, brain = self.make()
+        await brain.ask("第一个问题")
+        llm.replies = [LLMRefused("declined")]
+        with self.assertRaises(LLMRefused):
+            await brain.ask("第二个问题")
+        # One refusal is about the question: the conversation goes on.
+        await brain.ask("第三个问题")
+        self.assertEqual(len(llm.requests[-1][1]), 3)
+        llm.replies = [LLMRefused("declined"), LLMRefused("declined")]
+        with self.assertRaises(LLMRefused):
+            await brain.ask("第四个问题")
+        with self.assertLogs("xiaobrain.brain", "WARNING"):
+            with self.assertRaises(LLMRefused):
+                await brain.ask("第五个问题")
+        # Twice in a row it is the conversation: the next question goes alone.
+        await brain.ask("第六个问题")
+        _, messages = llm.requests[-1]
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].text.endswith("第六个问题"))
+        # Nothing was lost from the log, and the conversation continues from here.
+        self.assertEqual(len({t.session_id for t in store.recent_turns()}), 1)
+        await brain.ask("第七个问题")
+        self.assertEqual(len(llm.requests[-1][1]), 3)
+
+    async def test_a_conversation_with_nothing_answered_is_not_distilled(self):
+        _, store, llm, brain = self.make()
+        llm.replies = [LLMError("down"), LLMRefused("declined")]
+        for question in ("你好", "在吗"):
+            with self.assertRaises(LLMError):
+                await brain.ask(question)
+        # Nothing to learn from: closed without asking the model, and without
+        # a summary that would push real ones out of the prompt.
+        self.assertEqual(await brain.consolidate_due(force=True), 1)
+        self.assertEqual(llm.extractions, [])
+        self.assertTrue(store.get_session(1).consolidated)
+        self.assertEqual(store.recent_summaries(5), [])
+
+    async def test_memories_changed_during_distillation_stay_as_the_owner_left_them(
+        self,
+    ):
+        _, store, llm, brain = self.make()
+        kept = store.add_memory("主人喜欢喝咖啡", "manual")
+        edited = store.add_memory("主人住在上海", "manual")
+        removed = store.add_memory("主人养了一只狗", "manual")
+        corrected = store.add_memory("主人属龙", "manual")
+        await brain.ask("我搬到北京了")
+        original = llm.extract
+
+        async def extract_while_the_owner_edits(system, prompt, schema):
+            store.update_memory(edited, "主人住在北京朝阳区")
+            store.remove_memory(removed)
+            store.update_memory(corrected, "主人属蛇")
+            return await original(system, prompt, schema)
+
+        llm.extract = extract_while_the_owner_edits
+        llm.update = MemoryUpdate(
+            summary="主人搬家了。",
+            add=["主人搬到了北京"],
+            update=[
+                MemoryEdit(id=kept, text="主人喜欢喝咖啡和茶"),
+                MemoryEdit(id=edited, text="主人住在北京"),
+                MemoryEdit(id=removed, text="主人养了一只猫"),
+            ],
+            remove=[corrected],
+        )
+        self.assertEqual(await brain.consolidate_due(force=True), 1)
+        self.assertEqual(
+            [m.text for m in store.memories()],
+            ["主人喜欢喝咖啡和茶", "主人住在北京朝阳区", "主人属蛇", "主人搬到了北京"],
+        )
+
+    async def test_distill_says_what_happened_to_each_conversation(self):
+        _, store, llm, brain = self.make()
+
+        def report(distilled=0, failed=0, in_use=0, memory_enabled=True):
+            return {
+                "memory_enabled": memory_enabled,
+                "distilled": distilled,
+                "failed": failed,
+                "in_use": in_use,
+            }
+
+        pending = brain.begin("记住我喜欢喝茶")
+        self.assertEqual(await brain.distill(force=True), report(in_use=1))
+        async for _ in pending.pieces():
+            pass
+        pending.commit()
+        llm.update = LLMError("down")
+        with self.assertLogs("xiaobrain.brain", "WARNING"):
+            self.assertEqual(await brain.distill(force=True), report(failed=1))
+        llm.update = MemoryUpdate(
+            summary="s", add=["主人喜欢喝茶"], update=[], remove=[]
+        )
+        self.assertEqual(await brain.distill(force=True), report(distilled=1))
+        self.assertEqual(await brain.distill(force=True), report())
+        brain.settings.memory_enabled = False
+        await brain.ask("又一次对话")
+        self.assertEqual(await brain.distill(force=True), report(memory_enabled=False))
+
     async def test_failed_consolidation_is_retried_then_parked(self):
         _, store, llm, brain = self.make()
         await brain.ask("hello")
@@ -555,12 +923,39 @@ class EngineTests(Base):
             明天早上七点叫我起床 今天多少度 明天会下雪吗 打开客厅的灯 播放周杰伦的歌
             今天天气怎么样 帮我定一个七点的闹钟 音量调到五十 请打开空调 暂停 下一首 我想听相声
             十分钟后提醒我关火 明天要带伞吗 空调关了 把电视关掉 放首歌 北京天气 我想听周杰伦""".split()
+        # Said while music plays or a device is in use; sending one of these
+        # to the model would pause the music and answer that it cannot do it.
+        native += (
+            """暂停播放 暂停音乐 继续播放音乐 停止播放音乐 下一首歌 上一首歌 定时十分钟
+            下雨了吗 再来一首 换首歌 循环播放 放周杰伦的歌 听周杰伦的歌 关卧室的灯
+            开客厅灯 十分钟后关灯 调大音量 计时五分钟 明天八点钟叫我 今天冷吗 今天有雨吗
+            放小猪佩奇 半小时后关空调 把灯关了 空调调到二十六度 灯调亮一点 关空调 开电视
+            声音小一点 音量大一点 播放音乐 放一首歌 来一首周杰伦的歌 单曲循环 切歌 停 别说了
+            继续播放 上一首 明天下雨吗 外面冷吗 设个闹钟 七点叫我 半小时后提醒我 关一下灯
+            打开电视 关闭空调 把音量调小 放个故事 听广播 播放新闻""".split()
+        )
         native += ["turn off the lights", "play some jazz", "set an alarm for 7"]
         native += ["what's the weather like", "turn the living room light on"]
+        native += ["set a timer for ten minutes", "remind me to call mom", "volume up"]
+        native += ["turn up the volume", "will it rain tomorrow", "lights off", "next"]
         model = """给我讲个笑话 请问量子计算是什么 为什么会下雨 继续 天气预报是怎么做出来的
             帮我想个周末计划 人为什么要定时吃饭 帮我写一首关于灯的诗 你觉得开灯睡觉好吗
             空调的工作原理是什么 讲讲电视的历史 请问今天是几号 我想听听你的看法""".split()
+        # Questions that only mention a device, music or the weather.
+        model += """来聊聊天吧 放假去哪里玩好 我想听你讲讲三国 听音乐对胎儿好吗
+            关灯玩手机伤眼睛吗 放下手机对孩子有什么好处 今天我们学了为人民服务 你是谁
+            讲一个睡前故事 你记得我叫什么吗 推荐一本书 怎么做红烧肉 再说一遍 放心吧我没事
+            放弃很容易吗 听说你很聪明 关于灯的历史讲一讲 打开心扉的方法是什么
+            空调和风扇哪个省电 声音是怎么传播的 提醒一下我们刚才聊到哪了 你会唱歌吗
+            讲讲周杰伦 放松的方法有哪些 停止内耗有什么办法""".split()
+        # Follow-ups that are as natural after a joke as after a song, and a
+        # statement that merely has a time and a verb in it.
+        model += (
+            "再来一个 下一个 换一个 再来一遍 我明天三点开会 美联储会调高利率吗".split()
+        )
         model += ["what is the capital of France", "how does a timer chip work?"]
+        model += ["is the weather forecast science reliable in general", "who are you"]
+        model += ["explain how alarms evolved", "tell me a joke"]
         for text in native:
             with self.subTest(text=text):
                 self.assertEqual(engine.route(text)[0], ROUTE_NATIVE)
@@ -579,6 +974,14 @@ class EngineTests(Base):
         self.assertEqual(keyword.route("请")[0], ROUTE_IGNORE)
         # A device command stays one even after a polite keyword.
         self.assertEqual(keyword.route("请打开空调")[0], ROUTE_NATIVE)
+
+    def test_routing_is_quick_whatever_is_said(self):
+        engine, _, _, _ = self.engine()
+        for text in ("把" * 2000, "放" + "啊" * 2000, "turn the " + "a " * 1000):
+            with self.subTest(text[:8]):
+                start = time.perf_counter()
+                engine.route(text)
+                self.assertLess(time.perf_counter() - start, 0.5)
 
     async def test_answer_is_spoken_logged_and_followed_by_wake(self):
         engine, speaker, llm, store = self.engine()
@@ -657,6 +1060,7 @@ class EngineTests(Base):
         await self.run_engine(engine)
         speaker.hear("你好吗")
         await self.settle(engine, speaker)
+        self.assertEqual(engine.status()["last_error"], "no network")
         speaker.hear("how are you")
         await self.settle(engine, speaker)
         speaker.hear("再试一次")
@@ -669,7 +1073,11 @@ class EngineTests(Base):
                 "现在好了。",
             ],
         )
-        self.assertEqual(engine.status()["last_error"], "no network")
+        # The reason for an apology stays readable after things work again,
+        # with the time it happened.
+        status = engine.status()
+        self.assertEqual(status["last_error"], "no network")
+        self.assertAlmostEqual(status["last_error_at_ms"], now_ms(), delta=5000)
 
     async def test_apology_is_not_cut_off_by_our_own_muting(self):
         engine, speaker, llm, _ = self.engine()
@@ -798,6 +1206,80 @@ class EngineTests(Base):
         _, messages = llm.requests[1]
         self.assertEqual([m.role for m in messages], ["user"])
         self.assertNotIn("被拒绝", messages[0].text)
+
+    async def test_a_refusal_nobody_waited_for_still_counts(self):
+        # The stream had already ended in a refusal while the first sentence
+        # was being spoken, and then the person talked over it. The engine
+        # never read the refusal, but the question must not be sent again.
+        engine, speaker, llm, store = self.engine(continuous=False)
+        speaker.say_seconds = 0.2
+        original = llm.stream
+
+        async def declined_after_a_sentence(system, messages):
+            llm.requests.append((system, messages))
+            yield "让我想想。"
+            raise LLMRefused("declined mid-answer")
+
+        llm.stream = declined_after_a_sentence
+        await self.run_engine(engine)
+        speaker.hear("一个中途被拒绝的问题")
+        await asyncio.sleep(0.05)  # speaking; the refusal waits in the outbox
+        llm.stream = original
+        speaker.say_seconds = 0.0
+        speaker.hear("算了，今天星期几")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["让我想想。", "好的。"])
+        _, messages = llm.requests[-1]
+        self.assertEqual([m.role for m in messages], ["user"])
+        self.assertNotIn("被拒绝", messages[0].text)
+        turns = store.recent_turns()
+        self.assertEqual(
+            [t.meta.get("unanswered") for t in turns],
+            ["refused", "refused", None, None],
+        )
+
+    async def test_a_reply_with_nothing_to_say_is_a_failure(self):
+        # Only a link: the built-in answer was silenced, and reading the reply
+        # aloud would say nothing. Silence must not pass for an answer.
+        engine, speaker, llm, store = self.engine()
+        llm.replies = [
+            "https://www.mi.com/service",
+            "好的。\nhttps://www.mi.com\n就是这个。",
+        ]
+        await self.run_engine(engine)
+        speaker.hear("小米客服的网址是什么")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["抱歉，我现在联系不上Claude，请稍后再试。"])
+        self.assertEqual(engine.status()["answered"], 0)
+        self.assertEqual(store.recent_turns()[0].meta["unanswered"], "failed")
+        # A link among words is simply left out by the speaker.
+        speaker.hear("再说一遍")
+        await self.settle(engine, speaker)
+        self.assertEqual(engine.status()["answered"], 1)
+        self.assertEqual(len(speaker.said), 2)
+        self.assertEqual(store.recent_turns()[-1].meta["interrupted"], False)
+
+    async def test_stopping_in_mid_answer_leaves_nothing_running(self):
+        engine, speaker, llm, store = self.engine()
+        speaker.say_seconds = 30
+        llm.replies = ["这是一个很长的故事。" * 20]
+        before = asyncio.all_tasks()
+        task = asyncio.create_task(engine.run())
+        speaker.hear("讲个长故事")
+        while not speaker.said:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        # Memory maintenance and the answer are both over: the caller closes
+        # the store and the model client next.
+        left = [t for t in asyncio.all_tasks() - before if not t.done()]
+        self.assertEqual(left, [])
+        self.assertEqual(engine.status()["state"], "stopped")
+        # What was being said when the service stopped is in the log.
+        turns = store.recent_turns()
+        self.assertEqual([t.role for t in turns], ["user", "assistant"])
+        self.assertTrue(turns[1].meta["interrupted"])
 
     async def test_speaker_connection_is_retried(self):
         engine, speaker, llm, _ = self.engine()

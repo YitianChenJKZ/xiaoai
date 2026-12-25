@@ -36,8 +36,9 @@ class ConsoleSpeaker(Speaker):
             if line.strip():
                 return Utterance(line.strip(), int(time.time() * 1000))
 
-    async def say(self, text: str) -> None:
+    async def say(self, text: str) -> bool:
         print(f"{self.name}: {text}", flush=True)
+        return True
 
     async def interrupt(self) -> None:
         pass

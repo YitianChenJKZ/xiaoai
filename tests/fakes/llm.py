@@ -19,6 +19,9 @@ sent from ``server.requests``. Keys both servers understand:
 ``headers``       extra response headers, e.g. ``{"x-should-retry": "false"}``
 ``stream_error``  error fields to send as an in-stream error event after the pieces
 ``disconnect``    true to drop the connection part way through the answer
+``events``        the exact server-sent events to stream instead, as ``(name, payload)``
+``raw``           a body sent as it is with status 200, by a server that is not the
+                  API at all (``content_type`` says what it claims to be: ``text/html``)
 
 Each server documents the keys only it understands.
 """
@@ -217,6 +220,13 @@ class FakeLLMServer:
             error = self._error(status, reply.get("error") or {}, rid)
             return web.json_response(error, status=status, headers=headers)
 
+        if "raw" in reply:
+            raw = reply["raw"]
+            return web.Response(
+                body=raw.encode() if isinstance(raw, str) else raw,
+                content_type=reply.get("content_type", "text/html"),
+                headers=headers,
+            )
         turn = Turn(number, body, reply, self._pieces(reply))
         if body.get("stream"):
             return await self._stream(request, turn, headers)
@@ -275,6 +285,11 @@ class FakeLLMServer:
             await response.write(self._encode(*event, sent))
             sent += 1
 
+        if "events" in turn.reply:
+            for name, data in turn.reply["events"]:
+                await send((name, data))
+            await response.write_eof()
+            return response
         for event in self._head(turn):
             await send(event)
         delay = turn.reply.get("delay", 0)
@@ -312,6 +327,8 @@ class FakeAnthropic(FakeLLMServer):
     and ``stop_sequence``. A refusal is ``{"stop_reason": "refusal",
     "stop_details": {"type": "refusal", "category": "cyber"}}``, with or without
     ``text`` produced before it. Without text the answer has no content block.
+    ``content`` gives the content blocks of an answer that is not streamed, in
+    place of the single text block.
     """
 
     path = "/v1/messages"
@@ -358,6 +375,7 @@ class FakeAnthropic(FakeLLMServer):
 
     def _final(self, turn: Turn) -> dict[str, Any]:
         content = [{"type": "text", "text": turn.text}] if turn.text else []
+        content = turn.reply.get("content", content)
         return self._message(
             turn, content=content, **self._stop(turn), usage=self._usage(turn)
         )

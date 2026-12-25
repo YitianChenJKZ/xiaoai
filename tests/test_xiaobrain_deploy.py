@@ -1,0 +1,276 @@
+"""The start script inside the AWS template, run against stand-in commands.
+
+The template cannot be deployed from a test, but the script it installs is plain
+shell: it is rendered the way CloudFormation would and run with `aws`, `docker`,
+`mount` and friends replaced by small recorders. The settings check it performs
+before replacing the container is the real ``xiaobrain settings``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ROOT / "deploy" / "aws" / "template.yaml"
+IMAGE = "123456789012.dkr.ecr.eu-west-2.amazonaws.com/xiaobrain:latest"
+
+STAND_INS = {
+    "aws": """
+        echo "aws $1 $2" >> "$LOG"
+        case "$1 $2" in
+          "ssm get-parameters-by-path")
+            if [ -e "$CTL/ssm-down" ]; then echo "ThrottlingException" >&2; exit 254; fi
+            cat "$CTL/parameters.json";;
+          "ecr get-login-password") echo "ecr-password";;
+        esac
+    """,
+    "docker": """
+        echo "docker $*" >> "$LOG"
+        case "$1" in
+          login) cat > /dev/null;;
+          start) [ -e "$CTL/container" ] || exit 1; echo "old container started" >> "$LOG";;
+          rm) rm -f "$CTL/container";;
+          run)
+            if [ "$2" = "--rm" ]; then  # the settings check, for real
+              cd "$ROOT" && exec "$PY" -m xiaobrain settings
+            fi
+            names=()
+            while [ $# -gt 0 ]; do
+              if [ "$1" = "-e" ]; then names+=("$2"); shift; fi
+              shift
+            done
+            "$PY" -c 'import json, os, sys
+names = sys.argv[1:]
+with open(os.environ["CTL"] + "/container-env.json", "w") as out:
+    json.dump({name: os.environ[name] for name in names}, out)' "${names[@]}"
+            touch "$CTL/container";;
+        esac
+    """,
+    "mountpoint": '[ -e "$CTL/mounted" ]',
+    "blkid": '[ -e "$CTL/formatted" ]',
+    "mkfs": 'echo "mkfs $*" >> "$LOG"; touch "$CTL/formatted"',
+    "mount": 'echo "mount" >> "$LOG"; touch "$CTL/mounted"',
+    "sleep": "exit 0",
+}
+
+
+class _Template(yaml.SafeLoader):
+    """Reads `!Sub`, `!Ref` and the other short forms as plain mappings."""
+
+
+def _short_form(loader, suffix, node):
+    if isinstance(node, yaml.ScalarNode):
+        value = loader.construct_scalar(node)
+    elif isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+    else:
+        value = loader.construct_mapping(node, deep=True)
+    return {("Ref" if suffix == "Ref" else "Fn::" + suffix): value}
+
+
+_Template.add_multi_constructor("!", _short_form)
+
+
+def user_data() -> str:
+    """The instance's user data after `Fn::Sub`, as the machine receives it."""
+    with TEMPLATE.open(encoding="utf-8") as source:
+        template = yaml.load(source, Loader=_Template)
+    text = template["Resources"]["Instance"]["Properties"]["UserData"]["Fn::Base64"][
+        "Fn::Sub"
+    ]
+    values = {
+        "AWS::Region": "eu-west-2",
+        "ImageUri": IMAGE,
+        "ParameterPrefix": "/xiaobrain",
+    }
+
+    def substitute(match: re.Match) -> str:
+        name = match.group(1)
+        # `${!x}` is how a literal `${x}` is written; anything else must be a
+        # parameter, or CloudFormation rejects the template.
+        return "${" + name[1:] + "}" if name.startswith("!") else values[name]
+
+    return re.sub(r"\$\{([^}]*)\}", substitute, text)
+
+
+def here_document(text: str, opening: str, closing: str) -> str:
+    return text.split(opening + "\n", 1)[1].split("\n" + closing + "\n", 1)[0] + "\n"
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class StartScript(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.ctl = self.dir / "ctl"
+        self.ctl.mkdir()
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir()
+        for name, body in STAND_INS.items():
+            path = bin_dir / name
+            path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        script = here_document(
+            user_data(), "cat > /usr/local/bin/xiaobrain-start <<'SCRIPT'", "SCRIPT"
+        )
+        # Only the two paths differ from what runs on the instance.
+        script = re.sub(r"(?m)^DATA=.*$", f"DATA={self.ctl}/data", script)
+        script = re.sub(r"(?m)^DISK=.*$", f"DISK={self.ctl}/disk", script)
+        self.script = self.dir / "xiaobrain-start"
+        self.script.write_text(script, encoding="utf-8")
+        (self.ctl / "disk").touch()  # the data disk is attached
+        self.parameters(
+            ANTHROPIC_API_KEY="sk-ant-test-key\n",
+            XIAOBRAIN_TIMEZONE="Asia/Shanghai",
+        )
+
+    def parameters(self, **values: str) -> None:
+        listed = [
+            {"Name": f"/xiaobrain/{name}", "Value": value}
+            for name, value in values.items()
+        ]
+        (self.ctl / "parameters.json").write_text(
+            json.dumps({"Parameters": listed}, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def start(self) -> tuple[int, list[str], str]:
+        """Run the script once: exit code, what it called, what it printed."""
+        log = self.dir / "log"
+        log.write_text("")
+        environment = {
+            "PATH": f"{self.dir / 'bin'}:/usr/bin:/bin",
+            "HOME": str(self.dir),
+            "CTL": str(self.ctl),
+            "LOG": str(log),
+            "PY": sys.executable,
+            "ROOT": str(ROOT),
+        }
+        done = subprocess.run(
+            ["bash", str(self.script)],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return done.returncode, log.read_text().splitlines(), done.stderr
+
+    def container(self) -> dict[str, str]:
+        return json.loads((self.ctl / "container-env.json").read_text())
+
+    def test_the_rendered_script_and_unit_are_well_formed(self):
+        rendered = user_data()
+        for text in (rendered, self.script.read_text()):
+            checked = subprocess.run(
+                ["bash", "-n"], input=text, capture_output=True, text=True
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+        unit = here_document(
+            rendered, "cat > /etc/systemd/system/xiaobrain.service <<'UNIT'", "UNIT"
+        )
+        self.assertIn("ExecStart=/usr/local/bin/xiaobrain-start", unit)
+        self.assertIn("Restart=on-failure", unit)
+        # The admin page stays on the instance's loopback, and Docker does not
+        # start the container at boot, before the data disk is mounted.
+        script = self.script.read_text()
+        self.assertIn("-p 127.0.0.1:8080:8080", script)
+        self.assertIn("--restart on-failure", script)
+        self.assertNotIn("unless-stopped", script)
+
+    def test_first_boot_formats_mounts_and_starts(self):
+        code, calls, errors = self.start()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(calls[:2], [f"mkfs -t xfs {self.ctl}/disk", "mount"])
+        settings = "-e ANTHROPIC_API_KEY -e XIAOBRAIN_TIMEZONE"
+        self.assertEqual(
+            calls[-3:],
+            [
+                f"docker run --rm {settings} {IMAGE} settings",
+                "docker rm -f xiaobrain",
+                f"docker run -d --name xiaobrain --restart on-failure {settings} "
+                f"-p 127.0.0.1:8080:8080 -v {self.ctl}/data:/data {IMAGE}",
+            ],
+        )
+        # A reboot mounts the disk again without formatting it; a restart of
+        # the service does neither.
+        (self.ctl / "mounted").unlink()
+        code, calls, _ = self.start()
+        self.assertEqual((code, calls[0]), (0, "mount"))
+        code, calls, _ = self.start()
+        self.assertEqual((code, calls[0]), (0, "aws ssm get-parameters-by-path"))
+
+    def test_values_arrive_exactly_as_stored(self):
+        awkward = 'tok\'en "with" $dollar `tick` = and spaces'
+        self.parameters(
+            ANTHROPIC_API_KEY="sk-ant-test-key\n",  # stored from a file
+            XIAOBRAIN_PERSONA="家里有一只猫，叫年糕。\n说话简短一点。",
+            XIAOBRAIN_NATIVE_PATTERNS="^(开灯|关灯)$\n音量.{0,4}(大|小)",
+            XIAOBRAIN_ADMIN_TOKEN=awkward,
+            MI_USER="13800138000",
+            PATH="/nowhere",  # not a setting: must not reach this script either
+            Notes="set up in December",
+        )
+        code, _, errors = self.start()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(
+            self.container(),
+            {
+                "ANTHROPIC_API_KEY": "sk-ant-test-key",
+                "XIAOBRAIN_PERSONA": "家里有一只猫，叫年糕。\n说话简短一点。",
+                "XIAOBRAIN_NATIVE_PATTERNS": "^(开灯|关灯)$\n音量.{0,4}(大|小)",
+                "XIAOBRAIN_ADMIN_TOKEN": awkward,
+                "MI_USER": "13800138000",
+            },
+        )
+        self.assertIn("Skipping /xiaobrain/PATH", errors)
+        self.assertIn("Skipping /xiaobrain/Notes", errors)
+
+    def test_a_mistake_in_a_setting_keeps_the_old_container(self):
+        self.assertEqual(self.start()[0], 0)
+        self.parameters(XIAOBRAIN_TIMEZONE="Asia/Beijing")
+        code, calls, errors = self.start()
+        self.assertEqual(code, 1)
+        self.assertIn("Settings problem: timezone 'Asia/Beijing'", errors)
+        self.assertEqual(
+            calls[-2:], ["docker start xiaobrain", "old container started"]
+        )
+        self.assertNotIn("docker rm -f xiaobrain", calls)
+        self.assertEqual(self.container()["XIAOBRAIN_TIMEZONE"], "Asia/Shanghai")
+
+    def test_parameter_store_out_of_reach_keeps_the_old_container(self):
+        self.assertEqual(self.start()[0], 0)
+        (self.ctl / "ssm-down").touch()
+        code, calls, errors = self.start()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            calls,
+            [
+                "aws ssm get-parameters-by-path",
+                "docker start xiaobrain",
+                "old container started",
+            ],
+        )
+        self.assertNotIn("Traceback", errors)
+
+    def test_without_the_data_disk_nothing_is_started(self):
+        # Starting the container without it would put a new, empty memory on
+        # the system disk.
+        (self.ctl / "disk").unlink()
+        code, calls, errors = self.start()
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("data disk is not attached", errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

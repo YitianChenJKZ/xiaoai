@@ -8,6 +8,7 @@ read when ``Settings.load`` runs, never at import time.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field, fields
@@ -28,39 +29,72 @@ DEFAULT_NAMES = {"claude": "Claude", "openai": "ChatGPT"}
 # the home: device control, media transport, volume, alarms, timers, weather.
 _APPLIANCE = "灯|空调|电视|风扇|窗帘|加湿器|净化器|扫地机|热水器|插座|暖气|地暖|音箱"
 _WHEN = "今天|明天|后天|大后天|现在|今晚|明早|这周|本周|下周|周末|外面"
+_MEDIA = (
+    "的歌|的音乐|的专辑|歌曲|音乐|歌|相声|评书|广播|电台|儿歌|白噪音|故事|戏曲|新闻"
+)
+# A command does not ask about something. "关灯" is one, "关灯玩手机伤眼睛吗" is a
+# question for the model, so the command patterns give way when these appear.
+_ASKING = "吗|呢|什么|怎么|怎样|如何|为何|好处|坏处|原理|历史|区别|意思|哪|谁"
+_COMMAND = rf"^(?!.*(?:{_ASKING}))"
 DEFAULT_NATIVE_PATTERNS = (
-    # Devices: a control verb at the start, after 把, or right next to an appliance.
-    r"^(请|帮我|麻烦|给我)?(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
-    r"把.+(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗)",
-    rf"^(请|帮我)?(开|关)({_APPLIANCE})",
-    rf"({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|调到|调高|调低|调成|度$)",
-    r"(调高|调低|调亮|调暗|亮一点|暗一点)",
+    # Devices: a control verb with something to control.
+    rf"{_COMMAND}(请|帮我|麻烦|给我)?(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
+    rf"{_COMMAND}.*把.{{1,10}}(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗)",
+    rf"{_COMMAND}(请|帮我|麻烦)?(开|关)(一下|下|个)?.{{0,6}}({_APPLIANCE})$",
+    rf"{_COMMAND}.*({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|调到|调高|调低|调成|度$)",
+    rf"{_COMMAND}.*(调高|调低|调亮|调暗|调大|调小|亮一点|暗一点)",
+    rf"{_COMMAND}.*(分钟|小时|点|点钟|点半)(之)?后?.{{0,3}}(开|关|打开|关闭|关掉).{{0,6}}({_APPLIANCE})",
     # Volume.
-    r"(音量|声音).{0,4}(大|小|高|低|调|百分)",
+    rf"{_COMMAND}.*(音量|声音).{{0,4}}(大|小|高|低|调|百分)",
     r"^(大声|小声|大点声|小点声|声音大|声音小|静音|取消静音)",
-    # Music and other media.
-    r"^(请|帮我|给我)?(播放|放一?(首|点|个|下|些|段)|来一?(首|点|个|段)|唱一?(首|个))",
-    r"^(请|帮我|给我)?(放|听)(歌|音乐|广播|电台|相声|评书|儿歌|白噪音)",
-    r"^(我想听|我要听)(?!听|你|他|她|大家|一下)",
-    r"^(暂停|继续播放|停止播放|下一首|上一首|下一曲|上一曲|换一首|切歌|单曲循环|随机播放|停止|停|别说了|别放了|闭嘴|安静)(吧|了|一下)?$",
+    # Music and other media: asking for something to be played.
+    rf"{_COMMAND}(请|帮我|给我)?(播放|放|听|来|唱)(一?(首|点|个|下|些|段|遍))?.{{0,12}}({_MEDIA})$",
+    rf"{_COMMAND}(请|帮我|给我)?(播放|放一?(首|点|个|下|些|段)|来一?(首|点|个|段)|唱一?(首|个))",
+    rf"{_COMMAND}(请|帮我|给我)?放(?!假|下|弃|心|松|学|手|大|过|开|在|到|进|出|慢|任).{{1,8}}$",
+    rf"{_COMMAND}(我想听|我要听)(?!听|你|他|她|大家|一下|说|到|见|懂|不).{{1,12}}$",
+    # Controlling what is playing.
+    r"^(请)?(暂停|停止|停|别说了|别放了|别唱了|闭嘴|安静)(播放)?(音乐|歌曲|歌)?(吧|了|一下)?$",
+    r"^继续(播放|放|听|唱)(音乐|歌曲|歌)?(吧|了|一下)?$",
+    # With 首 and 曲 only: 下一个, 再来一个 and 换一个 are just as natural after
+    # a joke the model told, and there they must reach the model.
+    r"^(下|上)一(首|曲)(歌|歌曲|音乐)?(吧)?$",
+    r"^(换(一)?(首|曲)(歌|歌曲)?|换歌|切歌|再来一(首|曲)|单曲循环|循环播放|随机播放|顺序播放)(吧)?$",
     # Alarms, timers and reminders.
     r"(闹钟|倒计时|计时器|定时器|定个时|定时关|定时开|提醒我|叫我起床|叫醒我)",
-    r"(点|分|分钟后?|小时后?)(叫我|喊我|提醒)",
+    r"(点|点钟|点半|分|分钟后?|小时后?)(叫我|喊我|提醒)",
+    r"(定时|计时)[\d一二两三四五六七八九十半]",
     # Weather, asked as a forecast rather than as a question about how it works.
     r"(天气|空气质量)(怎么样|如何|好不好|好吗|怎样)",
     r"天气(预报)?$",
     rf"({_WHEN}).{{0,8}}(天气|气温|温度|多少度|几度|冷不冷|热不热|下雨|下雪|带伞|刮风|雾霾)",
     r"(会不会|会|要)(下雨|下雪)吗",
+    rf"^({_WHEN})?(会|要|还)?(很)?(冷|热|下雨|下雪|有雨|有雪|刮风)(了)?吗$",
     # English.
     r"^(please )?(turn|switch) (on|off|up|down)\b",
     r"\bturn (the|my) .+ (on|off|up|down)\b",
+    r"^(the )?(lights?|music|tv|fan) (on|off)$",
     r"^(please )?(play|pause|stop|resume|skip|next|previous|mute|unmute)\b",
     r"\bvolume (up|down|to)\b",
     r"^(please )?(set|start|cancel|snooze) .*\b(alarm|timer|reminder)\b",
     r"^(please )?remind me\b",
     r"^(what's|what is|how's|how is) the weather\b",
     r"\bweather (like|today|tomorrow|tonight|this|for|in)\b",
+    r"^(will|is) it (going to )?(rain|snow)",
 )
+
+#: Settings that are never shown or logged.
+SECRET_SETTINGS = ("password", "api_key", "admin_token")
+#: Settings kept exactly as typed; every other text setting loses the spaces
+#: and line breaks around it, which a pasted key or name easily brings along.
+_AS_TYPED = ("password", "persona")
+#: The smallest value that makes sense for each whole-number setting.
+_AT_LEAST = {
+    "max_tokens": 1,
+    "history_messages": 1,
+    "max_memories": 0,
+    "recent_summaries": 0,
+    "document_token_budget": 0,
+}
 
 # Mapped from a short environment variable name to a field, in addition to the
 # generic XIAOBRAIN_<FIELD> form.
@@ -71,7 +105,7 @@ ENV_ALIASES = {
 }
 
 _TRUE = {"1", "true", "yes", "on"}
-_FALSE = {"0", "false", "no", "off", ""}
+_FALSE = {"0", "false", "no", "off"}
 
 
 @dataclass
@@ -131,8 +165,9 @@ class Settings:
     # --- memory and context ---------------------------------------------
     data_dir: str = "./xiaobrain-data"
     session_idle_minutes: float = 10.0
-    #: Messages of the current session replayed to the model.
-    history_messages: int = 40
+    #: Messages of the current session replayed to the model. Spoken turns are
+    #: short, so this is generous: a conversation rarely loses its beginning.
+    history_messages: int = 200
     memory_enabled: bool = True
     max_memories: int = 200
     recent_summaries: int = 5
@@ -147,6 +182,10 @@ class Settings:
     verbose: bool = False
 
     def __post_init__(self) -> None:
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if isinstance(value, str) and item.name not in _AS_TYPED:
+                setattr(self, item.name, value.strip())
         if self.provider not in PROVIDERS:
             raise ValueError(
                 f"provider must be one of {PROVIDERS}, got {self.provider!r}"
@@ -168,6 +207,8 @@ class Settings:
             # Current Claude models always think; low effort keeps a spoken
             # reply quick. Other providers keep their own default.
             self.effort = "low" if self.provider == "claude" else ""
+        elif self.effort.strip().lower() == "default":
+            self.effort = ""  # send none: whatever the provider does by itself
         if not self.assistant_name:
             self.assistant_name = DEFAULT_NAMES[self.provider]
         if isinstance(self.keywords, str):
@@ -199,20 +240,28 @@ class Settings:
                 ) from error
         if not 0 <= self.admin_port <= 65535:
             raise ValueError(f"admin_port must be 0 to 65535, got {self.admin_port}")
-        if self.reply_timeout <= 0 or self.poll_interval <= 0:
-            raise ValueError("reply_timeout and poll_interval must be positive")
+        for name in ("reply_timeout", "poll_interval", "session_idle_minutes"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be a positive number, got {value}")
+        for name, least in _AT_LEAST.items():
+            if getattr(self, name) < least:
+                raise ValueError(
+                    f"{name} must be at least {least}, got {getattr(self, name)}"
+                )
         key = self.api_key
-        other = (
-            "claude"
-            if key.startswith("sk-ant-")
-            else "openai" if key.startswith("sk-") else ""
-        )
-        if other and other != self.provider:
+        other = ""
+        if key.startswith("sk-ant-"):
+            other = "claude"
+        elif key.startswith(("sk-proj-", "sk-svcacct-")):
+            other = "openai"
+        if other and other != self.provider and not self.api_base:
             # A key in a settings file outranks the SDK's own variable, so a
             # provider switched on the command line would send it to the wrong
-            # company.
+            # company. Only prefixes that are unmistakable count, and not with
+            # `api_base`: a gateway hands out keys of its own.
             raise ValueError(
-                f"api_key looks like a key for {other}, but provider is "
+                f"api_key is a key for {other}, but provider is "
                 f"{self.provider!r}; set the matching key or remove `api_key`"
             )
 
@@ -256,73 +305,117 @@ class Settings:
     def _read_file(config_path: str | os.PathLike[str], types: dict[str, Any]) -> dict:
         path = Path(config_path)
         try:
-            with path.open("rb") as f:
-                data = json.load(f) if path.suffix == ".json" else yaml.safe_load(f)
-        except (yaml.YAMLError, json.JSONDecodeError) as error:
+            content = path.read_bytes()
+            if path.suffix == ".json":
+                data = written = json.loads(content)
+            else:
+                data = yaml.safe_load(content)
+                # The same file once more with every value as the text that
+                # was typed. YAML reads `admin_token: 0612` as the number 394
+                # and a phone number with its `+` as a plain number; a setting
+                # that is text keeps what was written.
+                written = yaml.load(content, Loader=yaml.BaseLoader)
+        except (yaml.YAMLError, ValueError) as error:
             raise ValueError(f"{path} cannot be read as settings: {error}") from error
         if data is None:
             return {}
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(written, dict):
             raise ValueError(f"{path}: expected a mapping of settings")
-        unknown = sorted(set(data) - set(types))
+        unknown = sorted(str(key) for key in written if key not in types)
         if unknown:
             raise ValueError(f"{path}: unknown settings {unknown}")
-        # A key left empty in the file means "not set here".
-        return {
-            key: _check(path, key, str(types[key]), value)
-            for key, value in data.items()
-            if value is not None and value != ""
-        }
+        values = {}
+        for key in written:
+            value = data[key]
+            if value is None or value == "":
+                continue  # a key left empty in the file means "not set here"
+            where = f"{path}: `{key}`"
+            values[key] = _from_file(where, str(types[key]), value, written[key])
+        return values
 
 
-def _check(path: Path, name: str, kind: str, value: Any) -> Any:
-    """Reject a file value of the wrong type instead of misreading it later.
+def _from_file(where: str, kind: str, value: Any, written: Any) -> Any:
+    """One value from a settings file, converted for its setting or refused.
 
-    YAML turns an unquoted `off` into False and digits into a number, which
-    matters for names, ids and tokens.
+    ``value`` is what the file format made of it, ``written`` the text as typed
+    (for JSON, the same value again).
     """
-    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if "list" in kind:
+        typed = value if isinstance(value, list) else [value]
+        typed_as = written if isinstance(written, list) else [written]
+        items = [_text_value(item, text) for item, text in zip(typed, typed_as)]
+        if len(typed) == len(typed_as) and None not in items:
+            return items
+        raise ValueError(f"{where}: expected text, or a list of texts")
+    if isinstance(value, str) and ("bool" in kind or "int" in kind or "float" in kind):
+        return _from_text(where, kind, value)  # a quoted `"100"` or `"yes"`
     if "bool" in kind:
         if isinstance(value, bool):
             return value
-    elif "list" in kind:
-        items = value if isinstance(value, list) else [value]
-        if all(isinstance(item, str) for item in items):
-            return items
-    elif "int" in kind:
+        raise ValueError(f"{where}: expected true or false, got {written!r}")
+    if "int" in kind:
         if isinstance(value, int) and not isinstance(value, bool):
             return value
-    elif "float" in kind:
-        if number:
+        raise ValueError(f"{where}: expected a whole number, got {written!r}")
+    if "float" in kind:
+        if is_number:
             return float(value)
-    elif isinstance(value, str):
+        raise ValueError(f"{where}: expected a number, got {written!r}")
+    text = _text_value(value, written)
+    if text is not None:
+        return text
+    if isinstance(value, bool):
+        # Not taken as text: `admin_token: off` written to switch the page off
+        # would otherwise protect it with the token "off".
+        raise ValueError(
+            f"{where}: {written!r} reads as true or false; put it in quotes if "
+            "it is meant as text, or leave the setting out"
+        )
+    raise ValueError(f"{where}: expected text, got {value!r}")
+
+
+def _text_value(value: Any, written: Any) -> str | None:
+    """A text setting's value, or None when it is not text.
+
+    Something YAML took for a number or a date stays the text that was typed.
+    """
+    if isinstance(value, str):
         return value
-    elif number:
-        return str(value)  # an id or token made of digits
-    raise ValueError(
-        f"{path}: `{name}` has the wrong type ({value!r}); " "put text values in quotes"
-    )
+    if isinstance(value, (bool, list, dict)) or value is None:
+        return None
+    if isinstance(written, str):
+        return written
+    if isinstance(value, int):
+        return str(value)  # JSON: an integer has one way to be written
+    return None
 
 
-def _coerce(name: str, kind: str, raw: str) -> Any:
-    variable = f"XIAOBRAIN_{name.upper()}"
+def _from_text(where: str, kind: str, raw: str) -> Any:
+    """Text from a file or the environment, converted for its setting."""
     if "bool" in kind:
         lowered = raw.strip().lower()
         if lowered in _TRUE:
             return True
         if lowered in _FALSE:
             return False
-        raise ValueError(f"{variable}: expected a boolean, got {raw!r}")
-    if "list" in kind:
-        return _coerce_list(name, variable, raw)
+        raise ValueError(f"{where}: expected true or false, got {raw!r}")
     try:
         if "int" in kind:
-            return int(raw)
+            return int(raw.strip())
         if "float" in kind:
-            return float(raw)
+            return float(raw.strip())
     except ValueError:
-        raise ValueError(f"{variable}: expected a number, got {raw!r}") from None
+        raise ValueError(f"{where}: expected a number, got {raw!r}") from None
     return raw
+
+
+def _coerce(name: str, kind: str, raw: str) -> Any:
+    """A value from the environment variable of a setting."""
+    variable = f"XIAOBRAIN_{name.upper()}"
+    if "list" in kind:
+        return _coerce_list(name, variable, raw)
+    return _from_text(variable, kind, raw)
 
 
 def _coerce_list(name: str, variable: str, raw: str) -> list[str]:

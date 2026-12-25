@@ -5,64 +5,109 @@ from __future__ import annotations
 import re
 from typing import AsyncIterator
 
-_HARD_STOPS = "。？！；!?;\n"
+_HARD_STOPS = "。？！；\n"
+#: ASCII marks end a sentence too, unless they sit inside a URL or a query string.
+_ASCII_STOPS = "!?;"
 _SOFT_STOPS = "，,、：:"
 #: A clause this long is spoken even without sentence punctuation.
 _SOFT_LIMIT = 60
+#: Nothing longer than this is handed to the speaker in one piece.
+_HARD_LIMIT = 240
 
 _CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)\s]+\)")
+# Every pattern below is bounded so that no input, however odd, takes more than
+# linear time: this runs on the loop that is listening to the speaker.
+_MD_LINK = re.compile(r"\[([^\]\n]{1,200})\]\([^)\s]{1,2000}\)")
 # Only characters a URL can contain, so Chinese text right after one survives.
 _URL = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
-_BOLD = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
-_EMPHASIS = re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])")
-_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
-_CODE = re.compile(r"`{1,3}([^`]*)`{1,3}")
+_BOLD = re.compile(r"(\*\*|__)(?=\S)(.{1,300}?)(?<=\S)\1")
+# A CJK character next to the star is fine ("重点是*这个*词"); a letter, digit
+# or another star is not ("3*4", "a*b", "**").
+_EMPHASIS = re.compile(
+    r"(?<![A-Za-z0-9*])\*(?=[^\s*])(.{1,300}?)(?<=[^\s*])\*(?![A-Za-z0-9*])"
+)
+_STRIKE = re.compile(r"~~(?=\S)(.{1,300}?)(?<=\S)~~")
+_CODE = re.compile(r"`{1,3}([^`\n]{0,2000})`{1,3}")
 _HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
 _QUOTE = re.compile(r"(?m)^[ \t]{0,3}>[ \t]?")
 _LIST_MARK = re.compile(r"(?m)^[ \t]*(?:[-+*•]|\d+[.)])[ \t]+")
-_TABLE_ROW = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
 _SPACES = re.compile(r"[ \t\r\f\v]+")
 # Symbols between two numbers are read as words, never dropped: "8~10" must
-# not become "810".
+# not become "810". Only on one line: "2\n* 3" is a list, not a product.
 _BETWEEN_NUMBERS = (
-    (re.compile(r"(?<=\d)\s*[~～]\s*(?=\d)"), "到", " to "),
-    (re.compile(r"(?<=\d)\s*[*×]\s*(?=\d)"), "乘以", " times "),
-    (re.compile(r"(?<=\d)\s*>\s*(?=\d)"), "大于", " is greater than "),
-    (re.compile(r"(?<=\d)\s*<\s*(?=\d)"), "小于", " is less than "),
+    (re.compile(r"(?<=\d)[ \t]{0,3}[~～][ \t]{0,3}(?=\d)"), "到", " to "),
+    (re.compile(r"(?<=\d)[ \t]{0,3}[*×][ \t]{0,3}(?=\d)"), "乘以", " times "),
+    (re.compile(r"(?<=\d)[ \t]{0,3}>[ \t]{0,3}(?=\d)"), "大于", " is greater than "),
+    (re.compile(r"(?<=\d)[ \t]{0,3}<[ \t]{0,3}(?=\d)"), "小于", " is less than "),
 )
+_URL_TAIL = "=&%/#-_."
+
+
+def _in_url(buffer: str, index: int) -> bool:
+    """Whether the character at ``index`` belongs to a URL."""
+    start = buffer.rfind("://", 0, index)
+    if start < 0:
+        return False
+    match = None
+    for match in _URL.finditer(buffer, max(0, start - 5)):
+        if match.start() <= index < match.end():
+            return True
+        if match.start() > index:
+            break
+    return False
+
+
+def _ends_sentence(buffer: str, index: int) -> bool:
+    char = buffer[index]
+    if char in _HARD_STOPS:
+        return True
+    following = buffer[index + 1] if index + 1 < len(buffer) else ""
+    if char == ".":
+        # A full stop followed by a space ends a sentence; "3.14" does not.
+        return following.isspace()
+    if char in _ASCII_STOPS:
+        if following and (following.isascii() and following.isalnum()):
+            return False  # "a?b=1": a query string, not a question
+        if following in _URL_TAIL and following:
+            return False
+        return not _in_url(buffer, index)
+    return False
 
 
 def _cut_point(buffer: str) -> int:
     """Index just after the last place where ``buffer`` can be cut for speech."""
     for index in range(len(buffer) - 1, -1, -1):
-        char = buffer[index]
-        if char in _HARD_STOPS:
-            return index + 1
-        if char == "." and index + 1 < len(buffer) and buffer[index + 1].isspace():
-            # A full stop followed by a space ends a sentence; "3.14" does not.
+        if _ends_sentence(buffer, index):
             return index + 1
     if len(buffer) >= _SOFT_LIMIT:
         for index in range(len(buffer) - 1, 0, -1):
             if buffer[index] not in _SOFT_STOPS:
                 continue
-            inside_number = (
-                buffer[index - 1].isdigit()
-                and index + 1 < len(buffer)
-                and buffer[index + 1].isdigit()
-            )
-            if not inside_number:  # "1,000" and "3:30" stay in one piece
+            if buffer[index - 1].isdigit():
+                # "1,000" and "3:30" stay in one piece. At the very end of the
+                # buffer the rest of the number may still be on its way.
+                if index + 1 == len(buffer) or buffer[index + 1].isdigit():
+                    continue
+            if not _in_url(buffer, index):
                 return index + 1
+    if len(buffer) >= _HARD_LIMIT:
+        # No punctuation at all: break at a space, or just break.
+        space = buffer.rfind(" ", _SOFT_LIMIT, _HARD_LIMIT)
+        return space + 1 if space > 0 else _HARD_LIMIT
     return 0
 
 
 async def speech_chunks(deltas: AsyncIterator[str]) -> AsyncIterator[str]:
-    """Regroup streamed text deltas into pieces that end at a natural pause."""
+    """Regroup streamed text deltas into pieces that end at a natural pause.
+
+    No piece is longer than ``_HARD_LIMIT``, however the text arrives: a
+    gateway that does not stream delivers a whole reply as one delta, and the
+    speaker cannot be asked to say all of it in one go.
+    """
     buffer = ""
     async for delta in deltas:
         buffer += delta
-        cut = _cut_point(buffer)
-        if cut:
+        while cut := _cut_point(buffer[:_HARD_LIMIT]):
             piece, buffer = buffer[:cut], buffer[cut:]
             if piece.strip():
                 yield piece
@@ -77,9 +122,6 @@ def for_speech(text: str) -> str:
     text = _URL.sub("", text)
     for pattern, zh, en in _BETWEEN_NUMBERS:
         text = pattern.sub(zh if chinese else en, text)
-    text = _TABLE_ROW.sub(
-        lambda row: row.group().strip(" \t|").replace("|", "，"), text
-    )
     text = _HEADING.sub("", text)
     text = _QUOTE.sub("", text)
     text = _LIST_MARK.sub("", text)
@@ -87,9 +129,22 @@ def for_speech(text: str) -> str:
     text = _EMPHASIS.sub(r"\1", text)
     text = _STRIKE.sub(r"\1", text)
     text = _CODE.sub(r"\1", text)
-    text = re.sub(r"\s*\n+\s*", "，", text.strip())
-    text = _SPACES.sub(" ", text)
-    return re.sub(r"，{2,}", "，", text).strip("， ")
+    # Line by line rather than one pattern over the whole text, which would
+    # take quadratic time on a long run of spaces.
+    text = "，".join(filter(None, map(_spoken_line, text.splitlines())))
+    text = re.sub(r"[ ]?，[ ]?", "，", text) if chinese else text.replace("，", ", ")
+    return re.sub(r"(，){2,}", "，", text).strip("，, ")
+
+
+def _spoken_line(line: str) -> str:
+    line = _SPACES.sub(" ", line).strip()
+    if line.startswith("|") or line.endswith("|"):
+        if "-" in line and not line.strip("|:- "):
+            return ""  # the row of dashes under a table header says nothing
+        line = "，".join(cell.strip() for cell in line.strip("|").split("|"))
+    elif line and not line.strip("-=_* "):
+        return ""  # a horizontal rule
+    return line
 
 
 def speech_seconds(text: str) -> float:

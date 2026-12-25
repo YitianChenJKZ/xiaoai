@@ -132,6 +132,7 @@ Resources:
             [ -e "$DISK" ] && break
             sleep 2
           done
+          [ -e "$DISK" ] || { echo "The data disk is not attached as $DISK." >&2; exit 1; }
           if ! mountpoint -q "$DATA"; then
             # A disk that already holds a filesystem is never formatted again.
             blkid "$DISK" >/dev/null 2>&1 || mkfs -t xfs "$DISK"
@@ -139,20 +140,50 @@ Resources:
             mount "$DISK" "$DATA"
           fi
 
+          # From here on, whatever fails, the container that was running comes
+          # back with the settings it had: a slip in a parameter, or Parameter
+          # Store being out of reach, must not take the speaker off line.
+          trap 'docker start xiaobrain >/dev/null 2>&1 || true' ERR
+
+          # Settings are taken from Parameter Store as they are, line breaks
+          # included, and reach Docker through this script's environment. (An
+          # environment file can hold one line for each value and no more.)
           umask 077
+          pairs=$(mktemp)
+          trap 'rm -f "$pairs"' EXIT
           aws ssm get-parameters-by-path --region "$REGION" \
-            --path "${ParameterPrefix}" --with-decryption \
-            --query 'Parameters[].[Name,Value]' --output text |
-            while IFS=$'\t' read -r name value; do
-              printf '%s=%s\n' "${!name##*/}" "$value"
-            done > /etc/xiaobrain.env
+            --path "${ParameterPrefix}" --with-decryption --output json |
+            python3 -c '
+          import json, re, sys
+          known = re.compile("(XIAOBRAIN|ANTHROPIC|OPENAI)_[A-Z0-9_]+|MI_(USER|PASS|DID)")
+          answer = sys.stdin.read()
+          if not answer.strip():
+              sys.exit(1)  # the command before has said why
+          for item in json.loads(answer)["Parameters"]:
+              name = item["Name"].rsplit("/", 1)[-1]
+              if not known.fullmatch(name):
+                  print("Skipping", item["Name"], "- not a xiaobrain setting", file=sys.stderr)
+                  continue
+              # A value stored from a file usually ends in a line break.
+              sys.stdout.write(name + "=" + item["Value"].rstrip("\r\n") + "\0")
+          ' > "$pairs"
+          settings=()
+          while IFS= read -r -d "" pair; do
+            export "$pair"
+            settings+=(-e "${!pair%%=*}")
+          done < "$pairs"
+
           aws ecr get-login-password --region "$REGION" |
             docker login --username AWS --password-stdin "${!IMAGE%%/*}"
           docker pull "$IMAGE"
+          # A mistake in a setting stops here, with its message in the journal.
+          docker run --rm "${!settings[@]}" "$IMAGE" settings >/dev/null
           docker rm -f xiaobrain 2>/dev/null || true
-          # The admin page listens on the instance's loopback only.
-          docker run -d --name xiaobrain --restart unless-stopped \
-            --env-file /etc/xiaobrain.env \
+          # The admin page listens on the instance's loopback only. Docker
+          # restarts the container when it fails, but not when the machine
+          # boots: then this script starts it, once the data disk is mounted.
+          docker run -d --name xiaobrain --restart on-failure \
+            "${!settings[@]}" \
             -p 127.0.0.1:8080:8080 \
             -v "$DATA":/data \
             "$IMAGE"
@@ -171,6 +202,10 @@ Resources:
           RemainAfterExit=yes
           ExecStart=/usr/local/bin/xiaobrain-start
           ExecStop=/usr/bin/docker stop xiaobrain
+          # A start that failed (no network yet, a parameter with a mistake in
+          # it) is tried again until it works.
+          Restart=on-failure
+          RestartSec=60
 
           [Install]
           WantedBy=multi-user.target

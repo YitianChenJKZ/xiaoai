@@ -28,3 +28,17 @@ def tiny_pdf(text: str = "") -> bytes:
         xref,
     )
     return out
+
+
+def locked_pdf(text: str, password: str = "", algorithm: str = "RC4-128") -> bytes:
+    """``tiny_pdf(text)`` encrypted. Without ``password`` it opens for anyone, as
+    files do that are only protected against printing or copying."""
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(tiny_pdf(text))))
+    writer.encrypt(user_password=password, owner_password="owner", algorithm=algorithm)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()

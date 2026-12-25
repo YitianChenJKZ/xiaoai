@@ -127,8 +127,9 @@ def build_messages(turns: list[Turn], tz: tzinfo | None) -> list[ChatMessage]:
     """Replay stored turns exactly the same way every time."""
     messages: list[ChatMessage] = []
     for turn in turns:
-        if turn.meta.get("unanswered"):
-            # Declined or failed earlier: logged, but not sent again.
+        if turn.meta.get("unanswered") or turn.meta.get("set_aside"):
+            # Declined or failed earlier, or part of a conversation the
+            # provider declined to continue: logged, but not sent again.
             continue
         if turn.role == "user":
             text = render_user(turn.text, turn.ts_ms, tz)

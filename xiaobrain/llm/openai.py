@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, AsyncIterator
 
 import openai
@@ -16,6 +17,8 @@ from xiaobrain.llm.base import (
     SchemaT,
     SystemBlock,
 )
+
+log = logging.getLogger("xiaobrain.llm")
 
 #: Output budget for ``extract``, the same as the Claude backend uses. It is kept
 #: apart from ``max_tokens`` so that a short budget for spoken replies cannot cut
@@ -34,7 +37,14 @@ POLICY_CODES = frozenset({"invalid_prompt", "bio_policy"})
 #: silence allowed between pieces of the stream.
 REPLY_TIMEOUT = openai.Timeout(60.0, connect=10.0)
 #: What the SDK's helpers raise when a 200 response is not the API at all.
-NOT_THE_API = (AssertionError, AttributeError, TypeError, RuntimeError, KeyError)
+NOT_THE_API = (
+    AssertionError,
+    AttributeError,
+    TypeError,
+    RuntimeError,
+    LookupError,
+    ValueError,
+)
 
 
 class OpenAILLM(LLM):
@@ -87,12 +97,14 @@ class OpenAILLM(LLM):
         request["max_output_tokens"] = self.settings.max_tokens
         final = None
         spoke = False
+        events = 0
         try:
             # Someone is waiting in front of a speaker: retry once and give up
             # on a stalled connection, instead of the SDK's patient defaults.
             client = self.client.with_options(max_retries=1, timeout=REPLY_TIMEOUT)
             async with client.responses.stream(**request) as stream:
                 async for event in stream:
+                    events += 1
                     if event.type == "response.output_text.delta":
                         if event.delta:
                             spoke = True
@@ -106,6 +118,11 @@ class OpenAILLM(LLM):
                         )
         except openai.APIError as error:
             raise _translate(error) from error
+        except NOT_THE_API as error:
+            raise _not_the_api(error) from error
+        if final is None and not events:
+            # Not one event: a web page, or a server that speaks something else.
+            raise LLMError(NOT_THE_API_HINT + " (no events).")
         if final is None:
             raise LLMError("OpenAI ended the stream before the answer was complete.")
         self.last_usage = _usage(final)
@@ -136,10 +153,7 @@ class OpenAILLM(LLM):
                 f"OpenAI returned unusable structured output: {_first_problem(error)}"
             ) from error
         except NOT_THE_API as error:
-            raise LLMError(
-                "The server did not answer like the OpenAI API; check `api_base` "
-                f"({type(error).__name__})."
-            ) from error
+            raise _not_the_api(error) from error
         self.last_usage = _usage(response)
         _raise_for_outcome(response)
         if response.status == "incomplete":
@@ -148,11 +162,25 @@ class OpenAILLM(LLM):
                 f"(reason: {_incomplete_reason(response)})"
             )
         if response.output_parsed is None:
+            if response.status is None:  # every response of the API has one
+                raise LLMError(NOT_THE_API_HINT + " (no status).")
             raise LLMError(f"No structured output (status: {response.status})")
         return response.output_parsed
 
     async def close(self) -> None:
         await self.client.close()
+
+
+NOT_THE_API_HINT = "The server did not answer like the OpenAI API; check `api_base`"
+
+
+def _not_the_api(error: Exception) -> LLMError:
+    # The same exception types could also be a mistake in this code, and then
+    # the hint below would point the wrong way: `--verbose` shows the traceback.
+    log.debug(
+        "Unexpected %s while reading the reply", type(error).__name__, exc_info=True
+    )
+    return LLMError(f"{NOT_THE_API_HINT} ({type(error).__name__}).")
 
 
 def _one_line(text: object) -> str:

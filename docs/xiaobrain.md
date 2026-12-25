@@ -48,6 +48,9 @@ somewhere, and a cloud host means it is not a box in your home.
 - When the model cannot answer (no credit, network trouble, a declined
   question, no reply within `reply_timeout`), the speaker says so briefly
   instead of staying silent.
+- A question the provider declines is left out of what later questions are
+  sent with, so it cannot get them declined too. After two in a row the
+  conversation starts afresh; memory and the log keep everything.
 - You pay for model API usage and for the cloud host.
 
 ## 1. Try it on your computer
@@ -110,7 +113,9 @@ pdm run xiaobrain run
 ```
 
 `pdm run xiaobrain chat` runs the same loop in the terminal with typed text in
-place of the speaker, which is handy for trying context and memory.
+place of the speaker, which is handy for trying context and memory. Leaving it
+(Ctrl-D) saves what was said to memory at once; with the speaker that happens
+when a conversation has been quiet for `session_idle_minutes`.
 
 ## 2. Give it context and check its memory
 
@@ -125,7 +130,9 @@ pdm run xiaobrain log                         # recent conversation
 
 Uploaded documents are part of every request, up to `document_token_budget`.
 An upload that would exceed the budget is refused with a message rather than
-cut short.
+cut short. A PDF needs selectable text (a scan has none). One that is only
+protected against printing or copying is read; one that needs a password to
+open is not. The admin page takes files up to 20 MB.
 
 Everything is kept in `data_dir`:
 
@@ -162,7 +169,7 @@ Whatever the host, it needs three secrets:
 | Secret | Value |
 | --- | --- |
 | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | the model API key |
-| `XIAOBRAIN_MI_TOKEN` | output of `pdm run xiaobrain login --export` on your computer |
+| `XIAOBRAIN_MI_TOKEN` | output of `pdm run xiaobrain login --export` on your computer (one long line; the deployment examples show how to store it without pasting it into a terminal) |
 | `XIAOBRAIN_ADMIN_TOKEN` | a long random string, the password of the admin page |
 
 and persistent storage mounted at `/data`.
@@ -184,13 +191,25 @@ All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
 environment; the environment wins over the file, and an empty variable counts
 as not set. A list setting in the environment is a JSON array or one item per
-line (`keywords` may also be separated by commas). The ones that matter most:
+line (`keywords` may also be separated by commas). Values in a YAML file are
+taken as written: `admin_token: 0612` is the text `0612`, with or without
+quotes.
+
+To see what all of that adds up to, with secrets hidden:
+
+```shell
+pdm run xiaobrain settings
+```
+
+The ones that matter most:
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | `provider` | `claude` or `openai` | `claude` |
 | `model` | model id | `claude-opus-5-6`, or `gpt-6.3-astra` for OpenAI |
-| `effort` | reasoning effort; lower answers sooner | `low` for Claude |
+| `effort` | reasoning effort; lower answers sooner. `default` leaves it to the provider | `low` for Claude |
+| `max_tokens` | upper bound for one reply, thinking included | `8000` |
+| `api_base` | address of a gateway in front of the provider | the provider's own |
 | `assistant_name` | what the assistant calls itself | `Claude` / `ChatGPT` |
 | `persona` | extra instructions, such as who lives in the home | |
 | `mode` | `all`, or `keyword` to answer only after one of `keywords` | `all` |
@@ -203,7 +222,8 @@ line (`keywords` may also be separated by commas). The ones that matter most:
 Notes on Claude: the default model `claude-opus-5-6` requires 30-day data
 retention on your Anthropic organization. Requests opt in to Anthropic's
 server-side fallback, so a question the model's safety classifiers decline is
-retried on another Claude model; set `fallbacks: false` to turn that off.
+retried on another Claude model, which then continues the answer; the same
+goes for distilling memories. Set `fallbacks: false` to turn that off.
 
 ## Privacy
 

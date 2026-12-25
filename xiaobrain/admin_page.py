@@ -215,7 +215,7 @@ async function loadStatus() {
 async function loadDocuments() {
   const data = await api("GET", "api/documents");
   $("usage").textContent = `About ${count(data.total_tokens)} of ${count(data.token_budget)} tokens used. `
-    + "The assistant reads these with every question. Uploading a name again replaces it.";
+    + "The assistant reads these with every question. Text or PDF files, up to 20 MB each. Uploading a name again replaces it.";
   fill("documents", data.documents.map((doc) => el("li", {},
     el("strong", {className: "text"}, doc.name),
     el("div", {className: "meta"},
@@ -346,8 +346,14 @@ onSubmit("remember", async () => {
 onClick("distill", async () => {
   const done = await api("POST", "api/memories/consolidate");
   await loadMemories();
-  const failed = done.pending ? ` ${done.pending} could not be distilled; see the service log.` : "";
-  notice(`Distilled ${done.distilled} conversation(s).${failed}`, Boolean(done.pending));
+  if (!done.memory_enabled) {
+    notice("Memory is switched off (memory_enabled), so nothing was distilled.", true);
+    return;
+  }
+  let text = `Distilled ${done.distilled} conversation(s).`;
+  if (done.in_use) text += ` ${done.in_use} still going on; it will be distilled when it ends.`;
+  if (done.failed) text += ` ${done.failed} could not be distilled; see the service log.`;
+  notice(text, Boolean(done.failed));
 });
 
 onClick("refresh", () => Promise.all([loadTurns(), loadStatus()]));

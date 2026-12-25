@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import getpass
+import json
 import logging
 import signal
 import sys
@@ -14,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from xiaobrain.brain import Brain
-from xiaobrain.config import Settings
+from xiaobrain.config import DEFAULT_NATIVE_PATTERNS, SECRET_SETTINGS, Settings
 from xiaobrain.documents import NotADocument, document_text
 from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
@@ -80,6 +82,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     history = commands.add_parser("log", help="recent conversation")
     history.add_argument("-n", type=int, default=20)
+    commands.add_parser(
+        "settings", help="show the settings in effect (secrets are not shown)"
+    )
     return parser
 
 
@@ -91,6 +96,25 @@ def load_settings(options: argparse.Namespace) -> Settings:
         "verbose": options.verbose,
     }
     return Settings.load(options.config, overrides)
+
+
+def cmd_settings(settings: Settings) -> None:
+    """Print what the file, the environment and the command line add up to.
+
+    It also serves as a check before a restart: a mistake in a setting ends
+    this command with the same one-line message, and nothing has been touched.
+    """
+    for field in dataclasses.fields(settings):
+        value = getattr(settings, field.name)
+        if field.name in SECRET_SETTINGS:
+            shown = "(set)" if value else "(not set)"
+        elif field.name == "native_patterns" and value == list(DEFAULT_NATIVE_PATTERNS):
+            shown = f"(the {len(value)} built-in patterns)"
+        elif isinstance(value, str):
+            shown = value
+        else:
+            shown = json.dumps(value, ensure_ascii=False)
+        print(f"{field.name}: {shown}")
 
 
 def open_store(settings: Settings) -> Store:
@@ -119,7 +143,7 @@ def _stamp(settings: Settings, ts_ms: int) -> str:
 
 # --- commands that talk to the speaker ------------------------------------
 async def cmd_run(settings: Settings) -> None:
-    from xiaobrain.admin import create_app, start_admin
+    from xiaobrain.admin import create_app, start_admin, stop_admin
 
     store = open_store(settings)
     llm = get_llm(settings)
@@ -139,13 +163,20 @@ async def cmd_run(settings: Settings) -> None:
             )
         await engine.run()
     finally:
-        if admin:
-            # A request still in flight must not hold up a host's shutdown.
-            with suppress(TimeoutError):
-                await asyncio.wait_for(admin.cleanup(), 3)
-        await speaker.close()
-        await llm.close()
-        store.close()
+        # Each step runs even if the one before fails or a second stop signal
+        # arrives: the admin server first (it cancels requests still in flight
+        # after a few seconds), then what those requests were using.
+        try:
+            if admin:
+                await stop_admin(admin)
+        finally:
+            try:
+                await speaker.close()
+            finally:
+                try:
+                    await llm.close()
+                finally:
+                    store.close()
 
 
 def _ask_credentials() -> tuple[str, str]:
@@ -262,8 +293,10 @@ async def cmd_chat(settings: Settings) -> None:
     settings.mute_native = False
     store = open_store(settings)
     llm = get_llm(settings)
+    brain = Brain(settings, store, llm)
     speaker = ConsoleSpeaker(settings.assistant_name)
-    engine = Engine(settings, store, Brain(settings, store, llm), speaker)
+    engine = Engine(settings, store, brain, speaker)
+    maintenance = asyncio.create_task(brain.maintain())
     try:
         await speaker.start()
         while True:
@@ -275,21 +308,51 @@ async def cmd_chat(settings: Settings) -> None:
             # faster than answers, and must not talk over them.
             await engine.handle(heard)
             await engine.idle()
+        await _remember_chat(settings, store, brain)
     finally:
-        await engine._stop(engine._answer)
-        await llm.close()
-        store.close()
+        try:
+            await engine.shutdown(maintenance)
+        finally:
+            await llm.close()
+            store.close()
+
+
+#: How long leaving `chat` may be held up by saving the conversation.
+CHAT_MEMORY_SECONDS = 20.0
+
+
+async def _remember_chat(settings: Settings, store: Store, brain: Brain) -> None:
+    """Leaving ends the conversation, so what was said becomes memory now
+    rather than after the idle time nobody will wait for."""
+    if not (settings.memory_enabled and store.sessions_to_consolidate(now_ms() + 1)):
+        return
+    print("Saving what was said to memory (Ctrl-C to skip)...", file=sys.stderr)
+    later = (
+        "it will be saved when xiaobrain next runs, or by `xiaobrain memory distill`"
+    )
+    try:
+        report = await asyncio.wait_for(brain.distill(force=True), CHAT_MEMORY_SECONDS)
+    except TimeoutError:
+        print(f"That is taking long; {later}.", file=sys.stderr)
+        return
+    if report["failed"]:
+        print(f"Not saved yet (see above); {later}.", file=sys.stderr)
 
 
 async def cmd_distill(settings: Settings) -> None:
     store = open_store(settings)
     llm = get_llm(settings)
     try:
-        done = await Brain(settings, store, llm).consolidate_due(force=True)
-        print(f"Distilled {done} conversation(s).")
-        waiting = len(store.sessions_to_consolidate(now_ms() + 1))
-        if waiting and settings.memory_enabled:
-            print(f"{waiting} could not be distilled yet; the reason is logged above.")
+        report = await Brain(settings, store, llm).distill(force=True)
+        if not report["memory_enabled"]:
+            print("Memory is switched off (memory_enabled: false); nothing to do.")
+            return
+        print(f"Distilled {report['distilled']} conversation(s).")
+        if report["failed"]:
+            print(
+                f"{report['failed']} could not be distilled; the reason is "
+                "logged above."
+            )
         for memory in store.memories():
             print(f"[{memory.id}] {memory.text}")
     finally:
@@ -384,7 +447,9 @@ def main(argv: list[str] | None = None) -> None:
             logging.getLogger(noisy).setLevel(logging.WARNING)
     command = options.command
     try:
-        if command == "run":
+        if command == "settings":
+            cmd_settings(settings)
+        elif command == "run":
             _run(cmd_run(settings))
         elif command == "login":
             _run(cmd_login(settings, options.export))

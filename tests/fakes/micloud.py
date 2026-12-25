@@ -231,6 +231,10 @@ class FakeMiCloud:
         self._tickets: dict[str, tuple[str, int, str]] = {}
         #: (userId, serviceToken) -> (sid, ssecurity)
         self._grants: dict[tuple[str, str], tuple[str, str]] = {}
+        #: Networks from which a saved login is not renewed, as Xiaomi does for
+        #: some data centres. A session says where it is with an ``X-Network``
+        #: header: ``cloud.session(headers={"X-Network": "datacentre"})``.
+        self.distrusted_networks: set[str] = set()
         self._runner: web.AppRunner | None = None
         self._sessions: list[aiohttp.ClientSession] = []
         self._routes = {
@@ -353,7 +357,8 @@ class FakeMiCloud:
     async def _service_login(self, request: web.Request) -> web.Response:
         sid, cookies = request.query.get("sid", ""), request.cookies
         login = (cookies.get("userId"), cookies.get("passToken"))
-        if sid in STS_HOSTS and login in self._logins:
+        trusted = request.headers.get("X-Network") not in self.distrusted_networks
+        if sid in STS_HOSTS and login in self._logins and trusted:
             self.passtoken_logins += 1
             self.events.append(("login-passtoken", sid))
             self.login_device_ids.append(cookies.get("deviceId", ""))

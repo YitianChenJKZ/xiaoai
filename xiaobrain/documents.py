@@ -15,10 +15,14 @@ class NotADocument(ValueError):
     """The upload cannot be turned into text. The message says why."""
 
 
-def document_text(data: bytes) -> str:
-    """The text of an upload: UTF-8 as it is, a PDF through its text layer."""
+def document_text(data: bytes, max_chars: int = 0) -> str:
+    """The text of an upload: UTF-8 as it is, a PDF through its text layer.
+
+    With ``max_chars``, reading a PDF stops once it has given that much text: a
+    small file can expand into a great deal of it.
+    """
     if data[:1024].lstrip().startswith(b"%PDF-"):
-        return _pdf_text(data)
+        return _pdf_text(data, max_chars)
     try:
         # ``utf-8-sig`` drops the mark that Windows editors put first.
         text = data.decode("utf-8-sig")
@@ -30,27 +34,47 @@ def document_text(data: bytes) -> str:
     return text
 
 
-def _pdf_text(data: bytes) -> str:
+def _pdf_text(data: bytes, max_chars: int = 0) -> str:
     try:
         from pypdf import PdfReader
+        from pypdf.errors import DependencyError
     except ImportError as error:
         raise NotADocument(
             "Reading PDF files needs the `pypdf` package; install it or upload "
             "the text instead."
         ) from error
+    pages, size = [], 0
     try:
         reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
-            raise NotADocument("This PDF is password-protected; upload an open copy.")
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        # Many PDFs are encrypted only to restrict printing or copying and open
+        # without a password, which is the empty one here.
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise NotADocument(
+                "This PDF needs a password to open; upload a copy saved without one."
+            )
+        for page in reader.pages:
+            text = (page.extract_text() or "").strip()
+            if text:
+                pages.append(text)
+                size += len(text)
+            if max_chars and size > max_chars:
+                raise NotADocument(
+                    f"This PDF holds more text than can be kept (over {max_chars} "
+                    "characters; see document_token_budget). Upload the part "
+                    "that matters."
+                )
     except NotADocument:
         raise
+    except DependencyError as error:
+        raise NotADocument(
+            "This PDF is encrypted in a way that needs the `cryptography` "
+            "package; install it, or upload a copy saved without protection."
+        ) from error
     except Exception as error:  # pypdf raises many types for a damaged file
         raise NotADocument(f"This PDF could not be read: {error}") from error
-    text = "\n\n".join(page for page in pages if page)
-    if not text:
+    if not pages:
         raise NotADocument(
             "This PDF has no text in it, so it is probably a scan. "
             "Upload a version with selectable text."
         )
-    return text
+    return "\n\n".join(pages)

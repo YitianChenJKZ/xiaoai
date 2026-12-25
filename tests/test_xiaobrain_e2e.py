@@ -118,7 +118,9 @@ def script_history(cloud, *answers):
 class Household:
     """One run of the service against the fake cloud, as `xiaobrain run` wires it."""
 
-    def __init__(self, test, cloud, llm_server, provider, data_dir, **options):
+    def __init__(
+        self, test, cloud, llm_server, provider, data_dir, network="", **options
+    ):
         self.cloud = cloud
         defaults = {
             "account": cloud.username,
@@ -134,11 +136,16 @@ class Household:
         self.store = cli.open_store(self.settings)
         self.llm = get_llm(self.settings)
         self.brain = Brain(self.settings, self.store, self.llm)
-        self.speaker = XiaomiSpeaker(self.settings, session=cloud.session())
+        # ``network`` names where this run sits, for a cloud that does not
+        # renew logins from everywhere (``cloud.distrusted_networks``).
+        headers = {"X-Network": network} if network else {}
+        session = cloud.session(headers=headers)
+        self.speaker = XiaomiSpeaker(self.settings, session=session)
         self.speaker.backoff = 0.01
         self.speaker.pace = 0.01
         self.engine = Engine(self.settings, self.store, self.brain, self.speaker)
         self.task: asyncio.Task | None = None
+        self.closed = False
         test.addAsyncCleanup(self.stop)
 
     async def start(self) -> None:
@@ -150,6 +157,8 @@ class Household:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
+        if not self.closed:
+            self.closed = True
             await self.llm.close()
             self.store.close()
 
@@ -468,6 +477,60 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertIn("八进制", self.cloud.spoken[-1])
         self.assertEqual(host.speaker.describe()["last_error"], "")
 
+    async def test_a_copied_token_with_the_same_login_is_used_at_once(self):
+        # The usual way out when a host cannot renew: at home the saved login
+        # still works, so `xiaobrain login` needs no password and the file it
+        # writes has the same passToken with fresh service tokens. The host
+        # must use those, not conclude that nothing changed.
+        self.cloud.distrusted_networks.add("datacentre")
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        home_token = self.data / "mi.token"
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text(home_token.read_text())
+        host = Household(
+            self,
+            self.cloud,
+            server,
+            "claude",
+            host_data,
+            network="datacentre",
+            account="",
+            password="",
+        )
+        await host.start()
+        self.cloud.expire_service_tokens()
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        # At home: the saved login renews both services without a password.
+        before = json.loads(home_token.read_text())
+        passwords = self.cloud.password_logins
+        fresh = XiaomiSpeaker(laptop.settings, session=self.cloud.session())
+        await fresh.connect()
+        self.assertTrue(await fresh.login())
+        after = json.loads(home_token.read_text())
+        self.assertEqual(self.cloud.password_logins, passwords)
+        self.assertEqual(after["passToken"], before["passToken"])
+        self.assertNotEqual(after["micoapi"], before["micoapi"])
+        refused = [kind for kind, _ in self.cloud.events].count("login-failed")
+        host_token.write_text(home_token.read_text())
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertEqual(host.speaker.describe()["last_error"], "")
+        # The host asked for no login of its own: it used what the file brought.
+        self.assertEqual(
+            [kind for kind, _ in self.cloud.events].count("login-failed"), refused
+        )
+        self.assertEqual(
+            json.loads(host_token.read_text())["micoapi"], after["micoapi"]
+        )
+
     async def test_after_a_long_gap_old_questions_are_not_answered(self):
         server = await self.model_server(FakeAnthropic)
         home = Household(self, self.cloud, server, "claude", self.data)
@@ -545,6 +608,43 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(home.engine.answered, 1)
         # The two unanswered questions were not sent along with the third.
         self.assertEqual(len(user_texts(server.requests[-1].body)), 1)
+
+    async def test_a_reply_a_voice_cannot_say_is_not_passed_off_as_an_answer(self):
+        # The model answers with a link only. The built-in answer has been cut
+        # off by then, so saying nothing would leave the person in silence
+        # while the status counts one more answered question.
+        server = await self.model_server(FakeAnthropic)
+        replies = iter(
+            [
+                "https://www.mi.com/service/faq",
+                "> ",
+                "官网上有，网址是 https://www.mi.com 。",
+            ]
+        )
+        server.reply = lambda body, headers: next(replies)
+        self.cloud.native_seconds = 30.0
+        home = Household(
+            self, self.cloud, server, "claude", self.data, continuous=False
+        )
+        await home.start()
+        for question in ("小米客服的网址是什么", "再说一遍"):
+            await home.say_to_speaker(question)
+            self.assertEqual(
+                self.cloud.spoken[-1], "抱歉，我现在联系不上Claude，请稍后再试。"
+            )
+        self.assertEqual(home.engine.answered, 0)
+        self.assertIn("no text", home.engine.last_error)
+        # A link among words is left out and the words are spoken.
+        await home.say_to_speaker("到底在哪里")
+        self.assertEqual(self.cloud.spoken[-1], "官网上有，网址是 。")
+        self.assertEqual(home.engine.answered, 1)
+        turns = home.store.recent_turns()
+        self.assertEqual(
+            [turn.meta.get("unanswered") for turn in turns],
+            ["failed", "failed", None, None],
+        )
+        # The log keeps the link, which the admin page can show.
+        self.assertIn("https://www.mi.com", turns[-1].text)
 
     async def test_a_server_that_is_not_the_api_is_explained(self):
         async def portal(request):
@@ -938,6 +1038,21 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sleeps, [4.0])
         self.assertEqual(len(cloud.login_device_ids), logins + 2)
 
+        # A renewal that got no answer says nothing about the login, so the
+        # next refused poll tries again after the ordinary short wait, not at
+        # the twentieth failure, minutes later.
+        speaker._failures, speaker._renew_tried = 0, False
+        self.sleeps.clear()
+        restore = break_network(speaker)
+        with self.assertLogs("xiaobrain.speaker", "WARNING"):
+            await speaker._recover(LoginRejected("HTTP 401"))
+        restore()
+        self.assertEqual(self.sleeps, [2.0])
+        self.assertEqual(len(cloud.login_device_ids), logins + 2)
+        await speaker._recover(LoginRejected("HTTP 401"))
+        self.assertEqual(self.sleeps, [2.0])  # renewed: poll again at once
+        self.assertEqual(len(cloud.login_device_ids), logins + 3)
+
         # A login only a person can fix: a calm minute, and Xiaomi is not asked.
         cloud.password = "changed-elsewhere"
         cloud.expire_pass_tokens()
@@ -963,12 +1078,27 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         ):
             await store.save_token({**token, "micoapi": ["s", "new"]})
             await store.save_token({**token, "micoapi": ["s", "newer"]})
-        self.assertEqual(len(logged.records), 1)  # said once, not every time
+            self.assertEqual(len(logged.records), 1)  # said once, not every time
+            # The upstream client reads the file again after every rejected
+            # request, so what could not be written is served from memory;
+            # otherwise the stale file would come back for good.
+            self.assertEqual((await store.load_token())["micoapi"], ["s", "newer"])
+            self.assertEqual((await store.on_disk())["micoapi"], ["s", "t"])
+            store.rejected = "micoapi"
+            await store.save_token()  # Xiaomi rejected that token
+            self.assertNotIn("micoapi", await store.load_token())
+            self.assertEqual((await store.load_token())["passToken"], "P")
+        # Writable again: the file catches up with the next save.
+        store.rejected = None
+        await store.save_token({**token, "micoapi": ["s", "newest"]})
+        self.assertEqual((await store.on_disk())["micoapi"], ["s", "newest"])
+        self.assertEqual(await store.load_token(), await store.on_disk())
         # A hand-made file without an identity gives none to protect.
-        Path(store.token_path).write_text(json.dumps({"micoapi": ["s", "stale"]}))
-        store.rejected = "micoapi"
-        await store.save_token()
-        self.assertFalse(Path(store.token_path).exists())
+        handmade = KeepingTokenStore(str(Path(self.tmp.name) / "other.token"))
+        Path(handmade.token_path).write_text(json.dumps({"micoapi": ["s", "stale"]}))
+        handmade.rejected = "micoapi"
+        await handmade.save_token()
+        self.assertFalse(Path(handmade.token_path).exists())
 
 
 class CheckCommand(unittest.IsolatedAsyncioTestCase):
@@ -1068,11 +1198,14 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         isolate(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.server = FakeAnthropic(
-            reply=lambda body, headers: "你说的是："
-            + user_texts(body)[-1].split("] ", 1)[1]
-            + "。"
-        )
+
+        def reply(body, headers):
+            if is_extraction(body):
+                update = {**MEMORY_UPDATE, "add": ["主人喜欢先打招呼"]}
+                return json.dumps(update, ensure_ascii=False)
+            return "你说的是：" + user_texts(body)[-1].split("] ", 1)[1] + "。"
+
+        self.server = FakeAnthropic(reply=reply)
         await self.server.start()
         self.addAsyncCleanup(self.server.stop)
 
@@ -1117,8 +1250,28 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             answers, ["Claude: 你说的是：你好。", "Claude: 你说的是：今天过得怎么样。"]
         )
-        self.assertEqual(len(self.server.requests), 2)
         self.assertNotIn("HTTP Request", chat.stderr)
+        # Leaving ends the conversation, so it is distilled there and then:
+        # trying memory in `chat` works without waiting or another command.
+        self.assertEqual(
+            [is_extraction(request.body) for request in self.server.requests],
+            [False, False, True],
+        )
+        self.assertIn("Saving what was said to memory", chat.stderr)
+        self.assertNotIn("Saving", chat.stdout)  # the answers are all that is piped on
+        listed = await self.run_cli("memory", "list")
+        self.assertIn("主人喜欢先打招呼", listed.stdout)
+        # With memory switched off nothing is distilled, and `distill` says why.
+        quiet = {"XIAOBRAIN_MEMORY_ENABLED": "false"}
+        chat = await self.run_cli("chat", stdin="还在吗\n", **quiet)
+        self.assertEqual(chat.returncode, 0, chat.stderr)
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertNotIn("Saving", chat.stderr)
+        distill = await self.run_cli("memory", "distill", **quiet)
+        self.assertIn("Memory is switched off", distill.stdout)
+        self.assertEqual(len(self.server.requests), 4)
+        distill = await self.run_cli("memory", "distill")
+        self.assertIn("Distilled 1 conversation(s).", distill.stdout)
 
     async def test_operator_mistakes_end_in_one_line(self):
         cases = {

@@ -8,5 +8,5 @@ anthropic>=2.25.0
 openai>=3.76.1
 pydantic>=2
 yarl
-pypdf>=7.4.2
+pypdf[crypto]>=7.4.2
 tzdata

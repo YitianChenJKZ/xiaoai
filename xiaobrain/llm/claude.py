@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, AsyncIterator
 
 import anthropic
@@ -17,12 +18,18 @@ from xiaobrain.llm.base import (
     SystemBlock,
 )
 
-#: Models whose safety classifiers can decline a request and that accept a
-#: server-side retry on another model. Other models reject the parameter.
+log = logging.getLogger("xiaobrain.llm")
+
+#: Models that take a server-side retry on another model when their safety
+#: classifiers decline a request (the provider's documented list). A dated
+#: variant of one of them counts as well.
 FALLBACK_MODELS = frozenset(
     {
         "claude-fable-5-2",
+        "claude-mythos-5-2",
         "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-fable-5",
         "claude-opus-5-6",
         "claude-opus-5-5",
         "claude-opus-5",
@@ -36,7 +43,14 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 REPLY_TIMEOUT = anthropic.Timeout(60.0, connect=10.0)
 #: What the SDK's helpers raise when a 200 response is not the API at all, such
 #: as a login page from a proxy or a captive portal.
-NOT_THE_API = (AssertionError, AttributeError, TypeError, RuntimeError, KeyError)
+NOT_THE_API = (
+    AssertionError,
+    AttributeError,
+    TypeError,
+    RuntimeError,
+    LookupError,
+    ValueError,
+)
 CACHE = {"type": "ephemeral"}
 
 
@@ -94,11 +108,16 @@ class ClaudeLLM(LLM):
         # Someone is waiting in front of a speaker: retry once and give up on a
         # stalled connection, instead of the SDK's patient defaults.
         client = self.client.with_options(max_retries=1, timeout=REPLY_TIMEOUT)
-        if self.settings.fallbacks and self.model in FALLBACK_MODELS:
+        if self._falls_back(self.model):
             return client.beta.messages.stream(
                 **request, betas=[FALLBACK_BETA], fallbacks="default"
             )
         return client.messages.stream(**request)
+
+    def _falls_back(self, model: str) -> bool:
+        return self.settings.fallbacks and any(
+            model == name or model.startswith(name + "-") for name in FALLBACK_MODELS
+        )
 
     async def stream(
         self, system: list[SystemBlock], messages: list[ChatMessage]
@@ -106,6 +125,9 @@ class ClaudeLLM(LLM):
         said = False
         try:
             async with self._stream_manager(system, messages) as stream:
+                # When a fallback model takes over part way, it continues from
+                # the text already streamed: nothing is withdrawn, so every
+                # piece is passed on as it comes.
                 async for text in stream.text_stream:
                     said = said or bool(text.strip())
                     yield text
@@ -142,7 +164,14 @@ class ClaudeLLM(LLM):
         if config := self._output_config():
             request["output_config"] = config
         try:
-            response = await self.client.messages.parse(**request)
+            if self._falls_back(self.memory_model):
+                # Background work needs its own fallback: a conversation the
+                # first model declines to read would never become memory.
+                response = await self.client.beta.messages.parse(
+                    **request, betas=[FALLBACK_BETA], fallbacks="default"
+                )
+            else:
+                response = await self.client.messages.parse(**request)
         except anthropic.AnthropicError as error:
             raise _translate(error) from error
         except (pydantic.ValidationError, ValueError) as error:
@@ -151,6 +180,9 @@ class ClaudeLLM(LLM):
         except NOT_THE_API as error:
             raise _not_the_api(error) from error
         self.last_usage = _usage(response)
+        if response.stop_reason == "refusal":
+            category = getattr(response.stop_details, "category", None)
+            raise LLMRefused(f"Claude declined this request (category: {category})")
         if response.stop_reason != "end_turn" or response.parsed_output is None:
             raise LLMError(
                 f"No structured output (stop reason: {response.stop_reason})"
@@ -169,10 +201,23 @@ def _can_authenticate(client: anthropic.AsyncAnthropic) -> bool:
     )
 
 
+def _served_by(message: Any) -> str:
+    """The model that wrote the answer.
+
+    After a hand-over part way through a stream the message still carries the
+    name of the model that began it; the last ``fallback`` block says who took
+    over.
+    """
+    for block in reversed(message.content):
+        if block.type == "fallback":
+            return block.to.model
+    return message.model
+
+
 def _usage(message: Any) -> dict[str, Any]:
     usage = message.usage
     return {
-        "served_by": message.model,
+        "served_by": _served_by(message),
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cache_read_input_tokens": usage.cache_read_input_tokens or 0,
@@ -181,6 +226,11 @@ def _usage(message: Any) -> dict[str, Any]:
 
 
 def _not_the_api(error: Exception) -> LLMError:
+    # The same exception types could also be a mistake in this code, and then
+    # the hint below would point the wrong way: `--verbose` shows the traceback.
+    log.debug(
+        "Unexpected %s while reading the reply", type(error).__name__, exc_info=True
+    )
     return LLMError(
         "The server did not answer like the Claude API; check `api_base` "
         f"({type(error).__name__})."

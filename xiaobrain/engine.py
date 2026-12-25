@@ -74,6 +74,8 @@ class Engine:
         #: Held while an utterance is being dealt with, so `idle` sees the answer
         #: it started and not the one it replaced.
         self._handling = asyncio.Lock()
+        #: Log entries of answers that are still being written.
+        self._closing: set[asyncio.Future[None]] = set()
         self.started_ms = 0
         self.answered = 0
         self.state = "starting"
@@ -121,8 +123,22 @@ class Engine:
                 await self.handle(utterance)
         finally:
             self.state = "stopped"
-            await self._stop(self._answer)
-            await self._stop(maintenance)
+            await self.shutdown(maintenance)
+
+    async def shutdown(self, *others: asyncio.Task[Any]) -> None:
+        """Stop the answer in progress and ``others``, and wait for all of them.
+
+        This runs while the caller is itself being cancelled, so it must not
+        give up half-way: a task left running would use the store and the model
+        client after they are closed.
+        """
+        tasks = [task for task in (self._answer, *others) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._closing:  # an answer cancelled twice leaves its log entry here
+            await asyncio.gather(*self._closing, return_exceptions=True)
+        self._answer = None
 
     async def _connect(self) -> None:
         """Connect to the speaker, retrying so a cloud host can show why it waits."""
@@ -214,12 +230,14 @@ class Engine:
                     mute = None
                 spoken.append(text)
                 try:
-                    await self.speaker.say(text)
+                    said = await self.speaker.say(text)
                 except asyncio.CancelledError:
                     raise  # talked over: part of this piece was heard
                 except Exception:
                     spoken.pop()  # the speaker never said it
                     raise
+                if said is False:
+                    spoken.pop()  # nothing in it for a voice: a link, marks
             if not spoken:
                 # The stream ended without a word, for instance when thinking
                 # used up the whole output budget. Silence is not an answer.
@@ -245,7 +263,12 @@ class Engine:
         finally:
             # Shielded so a second cancellation cannot skip the log entry.
             heard = None if completed else "".join(spoken)
-            await asyncio.shield(self._finish(pending, producer, mute, heard, failed))
+            closing = asyncio.ensure_future(
+                self._finish(pending, producer, mute, heard, failed)
+            )
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
+            await asyncio.shield(closing)
         if self.settings.continuous:
             try:
                 await self.speaker.wake()
@@ -330,10 +353,22 @@ class Engine:
         with suppress(Exception):
             await self.speaker.say(text)
 
+    @property
+    def last_error(self) -> str:
+        """The latest problem. It stays after things work again, with its time:
+        it is the only record of why the household heard an apology."""
+        return self._last_error
+
+    @last_error.setter
+    def last_error(self, message: str) -> None:
+        self._last_error = message
+        self.last_error_at_ms = int(time.time() * 1000) if message else 0
+
     def status(self) -> dict[str, Any]:
         return {
             "state": self.state,
             "started_ms": self.started_ms,
             "answered": self.answered,
             "last_error": self.last_error,
+            "last_error_at_ms": self.last_error_at_ms,
         }

@@ -29,15 +29,30 @@ from xiaobrain.config import Settings
 from xiaobrain.documents import NOT_TEXT, NotADocument, document_text
 from xiaobrain.llm.base import LLMError
 from xiaobrain.speaker.base import Speaker
-from xiaobrain.store import Document, DocumentTooLarge, Store, Turn, now_ms
+from xiaobrain.store import Document, DocumentTooLarge, Store, Turn
 
 log = logging.getLogger("xiaobrain.admin")
 
 #: Every call that reads or changes data lives under this prefix, and the
 #: token check guards the prefix, so a new route cannot be left open by mistake.
 API = "/api"
-#: Largest request body taken. Uploads are plain text, so a few MB is plenty.
+#: Largest JSON body taken.
 MAX_BODY_BYTES = 4 * 1024 * 1024
+#: Largest file taken. A PDF is mostly layout and pictures, so it may be far
+#: larger than the text in it, which is what the document budget limits.
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+#: Longest text taken for a question, for the speaker to say, and for a memory
+#: or a document's name.
+MAX_ASK_CHARS = 8000
+MAX_SAY_CHARS = 500
+MAX_NOTE_CHARS = 1000
+#: A browser that keeps its connection open is dropped after this many seconds
+#: without a request (the default is an hour).
+KEEPALIVE_SECONDS = 75.0
+#: Requests under way, so that stopping can wait for them: (task, done).
+RUNNING: web.AppKey[set[tuple[asyncio.Task[Any], asyncio.Future[None]]]] = web.AppKey(
+    "running", set
+)
 
 NO_TOKEN = (
     "The admin API is switched off because admin_token is not configured. "
@@ -148,6 +163,31 @@ def _auth(settings: Settings) -> Middleware:
     return auth
 
 
+@web.middleware
+async def _as_sent(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Bodies are read as sent. The server does not inflate compressed ones
+    (see ``start_admin``): a few kilobytes could expand to gigabytes."""
+    encoding = request.headers.get("Content-Encoding", "").strip().lower()
+    if encoding not in ("", "identity"):
+        raise ApiError(415, "Send the request body uncompressed.")
+    return await handler(request)
+
+
+@web.middleware
+async def _track(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Note the request as under way until its handler returns."""
+    task = asyncio.current_task()
+    assert task is not None
+    entry = (task, asyncio.get_running_loop().create_future())
+    running = request.app[RUNNING]
+    running.add(entry)
+    try:
+        return await handler(request)
+    finally:
+        running.discard(entry)
+        entry[1].set_result(None)
+
+
 def _configured_token(settings: Settings) -> str:
     """The token to demand. Without a usable one there is no API at all."""
     token = settings.admin_token
@@ -202,11 +242,37 @@ class _AccessLog(AbstractAccessLogger):
             )
 
 
+#: How the server treats connections; ``start_admin`` and the tests use it.
+SERVER_OPTIONS: dict[str, Any] = {
+    "access_log_class": _AccessLog,
+    "access_log": log,
+    # Bodies are not inflated: the parser would do that on this loop, for
+    # anyone, before the token is looked at.
+    "auto_decompress": False,
+    "keepalive_timeout": KEEPALIVE_SECONDS,
+}
+
+
 # --- reading requests -----------------------------------------------------
+def _megabytes(size: int) -> str:
+    return f"{size / (1024 * 1024):g} MB"
+
+
 async def _body(request: web.Request) -> dict[str, Any]:
     """The body as a JSON object, whatever Content-Type the client claimed."""
+    too_large = ApiError(
+        413, f"The request is larger than {_megabytes(MAX_BODY_BYTES)}."
+    )
+    if (request.content_length or 0) > MAX_BODY_BYTES:
+        raise too_large
+    chunks, size = [], 0
+    async for chunk in request.content.iter_any():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise too_large
+        chunks.append(chunk)
     try:
-        data = json.loads(await request.read())
+        data = json.loads(b"".join(chunks))
     except (ValueError, RecursionError) as error:
         raise ApiError(400, "The request body must be a JSON object.") from error
     if not isinstance(data, dict):
@@ -214,8 +280,8 @@ async def _body(request: web.Request) -> dict[str, Any]:
     return data
 
 
-def _text(data: dict[str, Any], key: str = "text") -> str:
-    """A required string field, stripped."""
+def _text(data: dict[str, Any], key: str = "text", limit: int = 0) -> str:
+    """A required string field, stripped. ``limit`` is its greatest length."""
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ApiError(400, f"`{key}` is required and must be a non-empty string.")
@@ -224,7 +290,12 @@ def _text(data: dict[str, Any], key: str = "text") -> str:
     except UnicodeEncodeError as error:
         # Half of an emoji, say. SQLite could not store it.
         raise ApiError(400, f"`{key}` is not valid Unicode text.") from error
-    return value.strip()
+    value = value.strip()
+    if limit and len(value) > limit:
+        raise ApiError(
+            413, f"`{key}` is {len(value)} characters long; the most is {limit}."
+        )
+    return value
 
 
 def _ident(request: web.Request) -> int:
@@ -243,19 +314,28 @@ def _limit(request: web.Request) -> int:
     return int(raw)
 
 
-def _as_text(upload: str | bytes | bytearray) -> str:
+def _as_text(upload: str | bytes | bytearray, max_chars: int) -> str:
     """An upload as text, or a 415 saying why it cannot be read."""
     data = upload.encode() if isinstance(upload, str) else bytes(upload)
     try:
-        return document_text(data)
+        return document_text(data, max_chars)
     except NotADocument as error:
         raise ApiError(415, str(error)) from error
 
 
-async def _upload(request: web.Request) -> tuple[str, str]:
+async def _upload(request: web.Request, max_chars: int) -> tuple[str, str]:
     """Name and text of a multipart upload."""
+    too_large = ApiError(
+        413,
+        f"The file is larger than {_megabytes(MAX_UPLOAD_BYTES)}, the most that "
+        "can be uploaded. For a PDF, upload its text instead.",
+    )
+    if (request.content_length or 0) > MAX_UPLOAD_BYTES:
+        raise too_large
     try:
         form = await request.post()
+    except web.HTTPRequestEntityTooLarge:
+        raise too_large from None
     except web.HTTPException:
         raise
     except UnicodeDecodeError as error:
@@ -273,7 +353,9 @@ async def _upload(request: web.Request) -> tuple[str, str]:
         )
     # Off the event loop: a large PDF takes a while to read, and the same loop
     # is listening to the speaker.
-    return name, await asyncio.to_thread(_as_text, upload)
+    if len(name) > MAX_NOTE_CHARS:
+        raise ApiError(413, f"The name is longer than {MAX_NOTE_CHARS} characters.")
+    return name, await asyncio.to_thread(_as_text, upload, max_chars)
 
 
 # --- what the API returns -------------------------------------------------
@@ -385,10 +467,13 @@ class _Admin:
 
     async def put_document(self, request: web.Request) -> web.Response:
         if request.content_type == "multipart/form-data":
-            name, text = await _upload(request)
+            # Text with more characters than this is over the budget whatever
+            # it says, so reading a PDF can stop there.
+            most = 4 * self.settings.document_token_budget + 4
+            name, text = await _upload(request, most)
         else:
             data = await _body(request)
-            name, text = _text(data, "name"), _text(data)
+            name, text = _text(data, "name", MAX_NOTE_CHARS), _text(data)
         try:
             doc = self.store.put_document(
                 name, text, self.settings.document_token_budget
@@ -422,12 +507,12 @@ class _Admin:
         )
 
     async def add_memory(self, request: web.Request) -> web.Response:
-        text = _text(await _body(request))
+        text = _text(await _body(request), limit=MAX_NOTE_CHARS)
         return _json(self._memory(self.store.add_memory(text, "manual")))
 
     async def update_memory(self, request: web.Request) -> web.Response:
         ident = _ident(request)
-        text = _text(await _body(request))
+        text = _text(await _body(request), limit=MAX_NOTE_CHARS)
         if not self.store.update_memory(ident, text):
             raise ApiError(404, f"There is no memory {ident}.")
         return _json(self._memory(ident))
@@ -442,11 +527,9 @@ class _Admin:
         # One run at a time: two at once would each distill the same sessions
         # and save every new memory twice.
         async with self._distilling:
-            distilled = await self.brain.consolidate_due(force=True)
-        # The brain logs a session it could not distill and moves on, so what
-        # is still waiting is the only sign here that the model call failed.
-        pending = len(self.store.sessions_to_consolidate(now_ms() + 1))
-        return _json({"distilled": distilled, "pending": pending})
+            # Says what was distilled, what failed (the reason is in the log)
+            # and what was left alone because it is still going on.
+            return _json(await self.brain.distill(force=True))
 
     # --- conversation ---------------------------------------------------
     async def list_turns(self, request: web.Request) -> web.Response:
@@ -457,13 +540,13 @@ class _Admin:
         return _json({"utterances": self.store.recent_utterances(_limit(request))})
 
     async def ask(self, request: web.Request) -> web.Response:
-        text = _text(await _body(request))
+        text = _text(await _body(request), limit=MAX_ASK_CHARS)
         return _json({"reply": await self.brain.ask(text, source="admin")})
 
     async def say(self, request: web.Request) -> web.Response:
         if self.speaker is None:
             raise ApiError(503, "No speaker is attached to this service.")
-        text = _text(await _body(request))
+        text = _text(await _body(request), limit=MAX_SAY_CHARS)
         try:
             await self.speaker.say(text)
         except Exception as error:  # this call exists to show such failures
@@ -488,8 +571,11 @@ def create_app(
     """
     admin = _Admin(settings, store, brain, speaker, status)
     app = web.Application(
-        middlewares=[_errors, _auth(settings)], client_max_size=MAX_BODY_BYTES
+        middlewares=[_errors, _auth(settings), _as_sent, _track],
+        # The limit for a file upload; JSON bodies have their own in `_body`.
+        client_max_size=MAX_UPLOAD_BYTES,
     )
+    app[RUNNING] = set()
     app.on_response_prepare.append(_no_store)
     app.router.add_get("/", admin.page)
     app.router.add_get("/healthz", admin.healthz)
@@ -502,9 +588,9 @@ async def start_admin(app: web.Application, settings: Settings) -> web.AppRunner
     """Serve ``app`` on ``admin_host:admin_port``. Port 0 picks a free port.
 
     Raises ``OSError`` when the address cannot be bound. Stop the server with
-    ``await runner.cleanup()``.
+    ``await stop_admin(runner)``.
     """
-    runner = web.AppRunner(app, access_log_class=_AccessLog, access_log=log)
+    runner = web.AppRunner(app, shutdown_timeout=1.0, **SERVER_OPTIONS)
     await runner.setup()
     try:
         await web.TCPSite(runner, settings.admin_host, settings.admin_port).start()
@@ -518,6 +604,35 @@ async def start_admin(app: web.Application, settings: Settings) -> web.AppRunner
         bound_port(runner),
     )
     return runner
+
+
+async def stop_admin(runner: web.AppRunner, grace: float = 2.0) -> None:
+    """Stop serving, and return once no request is running any more.
+
+    Requests under way get ``grace`` seconds to finish and are then cancelled.
+    The caller closes the store and the model client next, and a request that
+    was still running would be using them.
+    """
+    for site in list(runner.sites):
+        await site.stop()  # nothing new comes in
+    entries = list(runner.app[RUNNING])
+    try:
+        if entries:
+            await asyncio.wait([done for _, done in entries], timeout=grace)
+    finally:
+        # Also when a second stop signal cut that wait short.
+        late = []
+        for task, done in entries:
+            if not done.done():
+                task.cancel()
+                late.append(done)
+        try:
+            if late:
+                # Bounded as well: a handler that will not stop must not hold
+                # up the host's shutdown.
+                await asyncio.wait(late, timeout=grace)
+        finally:
+            await runner.cleanup()
 
 
 def bound_port(runner: web.AppRunner) -> int:

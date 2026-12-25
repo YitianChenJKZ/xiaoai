@@ -107,7 +107,26 @@ class KeepingTokenStore(MiTokenStore):
     #: The service whose token was just rejected. Only that entry is dropped;
     #: without it every service token goes and the identity is all that is kept.
     rejected: str | None = None
+    #: What this process last wrote to the file. When the file holds anything
+    #: else, someone put it there: a new login.
+    written: dict | None = None
+    #: A token that could not be written. The upstream client reads the file
+    #: again after every rejected request, so it has to be served from here.
+    _unsaved: dict | None = None
     _warned = False
+
+    async def load_token(self) -> dict | None:
+        if self._unsaved is not None:
+            return dict(self._unsaved)
+        return await self.on_disk()
+
+    async def on_disk(self) -> dict | None:
+        """What the file itself holds, whoever wrote it."""
+        return await super().load_token()
+
+    def adopt(self, token: dict) -> None:
+        """Take a file that someone else put in place as the current token."""
+        self.written, self._unsaved = dict(token), None
 
     async def save_token(self, token: dict | None = None) -> None:
         if not token:
@@ -120,14 +139,17 @@ class KeepingTokenStore(MiTokenStore):
                 token = {key: saved[key] for key in PASS_TOKEN_KEYS}
             if not token:
                 # No identity to protect (a hand-made file): as upstream does.
+                self.written = self._unsaved = None
                 await super().save_token()
                 return
+        self.written = dict(token)
         text = json.dumps(token, indent=2)
         loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(None, _write_private, self.token_path, text)
         except OSError as error:
-            # The login still works from memory; it is lost at the next restart.
+            # The login still works, from here; it is lost at the next restart.
+            self._unsaved = dict(token)
             if not self._warned:
                 log.warning(
                     "Could not save the Xiaomi login to %s: %s",
@@ -135,6 +157,8 @@ class KeepingTokenStore(MiTokenStore):
                     error,
                 )
             self._warned = True
+        else:
+            self._unsaved = None
 
 
 class MiAccount(miservice.MiAccount):
@@ -152,9 +176,9 @@ class MiAccount(miservice.MiAccount):
         #: Why the login now needs a person (wrong password, expired login,
         #: verification code). Empty while trying again can still help.
         self.needs_person = ""
-        #: The passToken that was in place when the login was blocked. A token
-        #: file with another one means someone has logged in afresh.
-        self._blocked_pass: str | None = None
+        #: What the token file held when the login was blocked. A file with
+        #: anything else in it means someone has logged in afresh.
+        self._blocked_on: dict | None = None
         #: Set when the last login attempt never got an answer from Xiaomi.
         self.unreachable = ""
 
@@ -175,7 +199,7 @@ class MiAccount(miservice.MiAccount):
     def unblock(self) -> None:
         """Allow logins again, after new credentials or a new token file."""
         self.needs_person = ""
-        self._blocked_pass = None
+        self._blocked_on = None
 
     async def _remember(self) -> None:
         if self.token is None and self.token_store:
@@ -193,15 +217,19 @@ class MiAccount(miservice.MiAccount):
     async def login(self, sid):
         async with self._exclusive():
             if self.needs_person:
-                saved = await self.token_store.load_token() or {}
-                if saved.get("passToken") == self._blocked_pass:
+                saved = await self.token_store.on_disk() or {}
+                if saved in (self._blocked_on, self.token_store.written or {}):
                     # Asking again would only add a failed login, or another
                     # verification text message, to the account.
                     self._login_error = self.needs_person
                     return False
-                # Someone put a different login in place (a new token file).
+                # Someone put a different login in place: a token file copied
+                # from a computer where `xiaobrain login` worked. It may carry
+                # the same passToken with fresh service tokens, so any
+                # difference counts, not that one field.
                 self.unblock()
                 self.token = saved
+                self.token_store.adopt(saved)
                 if sid in saved:
                     return True  # use the token it brings before asking for one
             await self._remember()
@@ -222,7 +250,9 @@ class MiAccount(miservice.MiAccount):
                 self.token = before
                 await self.token_store.save_token(before)
             if self.needs_person:
-                self._blocked_pass = (before or {}).get("passToken")
+                # From now on only a file that differs from this one, and that
+                # this process did not write itself, lifts the block.
+                self._blocked_on = await self.token_store.on_disk() or {}
             return False
 
     async def _serviceLogin(self, uri, data=None):
@@ -327,7 +357,9 @@ class XiaomiSpeaker(Speaker):
     ) -> None:
         self.settings = settings
         self._own_session = session is None
-        self.session = session or ClientSession()
+        # Every request to Xiaomi is bounded: one that hangs would hold the
+        # account, and with it speaking and listening, for aiohttp's five minutes.
+        self.session = session or ClientSession(timeout=ClientTimeout(total=30))
         self._otp_callback = otp_callback
         self.account: MiAccount | None = None
         self.mina: MiNAService | None = None
@@ -595,6 +627,10 @@ class XiaomiSpeaker(Speaker):
             self._renew_tried = True
             if await self._renew():
                 return  # poll again right away with the new token
+            if self.account.unreachable:
+                # The renewal never got an answer, which says nothing about the
+                # login: try it again at the next refused poll.
+                self._renew_tried = False
         if rejected and self.account.needs_person:
             # Only a person can fix this (a new login). The account refuses
             # further attempts without asking Xiaomi, so wait calmly and say
@@ -613,6 +649,10 @@ class XiaomiSpeaker(Speaker):
             # Bounded, because the account is locked meanwhile and speaking,
             # muting and wake-up all wait for it.
             return bool(await asyncio.wait_for(self.account.login("micoapi"), 30.0))
+        except TimeoutError:
+            self.account.unreachable = "no answer within 30 seconds"
+            log.warning("Renewing the Xiaomi login failed: no answer from Xiaomi")
+            return False
         except Exception as error:  # never let the listener die
             reason = str(error) or type(error).__name__
             log.warning("Renewing the Xiaomi login failed: %s", reason)
@@ -646,10 +686,10 @@ class XiaomiSpeaker(Speaker):
                 f"The speaker refused action {action} (code {code}).{unknown}"
             )
 
-    async def say(self, text: str) -> None:
+    async def say(self, text: str) -> bool:
         text = for_speech(text)
         if not text:
-            return
+            return False  # a link, or marks only: nothing a voice can say
         if self._tts_by_command:
             await self._action(self._actions[0], [text])
         elif not await self.mina.text_to_speech(self.device_id, text):
@@ -661,6 +701,7 @@ class XiaomiSpeaker(Speaker):
             if not await self.is_playing():
                 break
             await asyncio.sleep(self.pace)
+        return True
 
     async def is_playing(self) -> bool:
         try:

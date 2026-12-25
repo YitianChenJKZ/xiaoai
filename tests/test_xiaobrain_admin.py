@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -20,14 +21,21 @@ from aiohttp.test_utils import TestClient, TestServer
 from fakes.pdf import tiny_pdf
 
 from xiaobrain.admin import (
+    MAX_ASK_CHARS,
     MAX_BODY_BYTES,
+    MAX_NOTE_CHARS,
+    MAX_SAY_CHARS,
+    MAX_UPLOAD_BYTES,
     PAGE_POLICY,
+    RUNNING,
+    SERVER_OPTIONS,
     bound_port,
     create_app,
     start_admin,
+    stop_admin,
 )
 from xiaobrain.admin_page import PAGE
-from xiaobrain.brain import Brain, MemoryUpdate
+from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
 from xiaobrain.config import Settings
 from xiaobrain.llm.base import LLM, ChatMessage, LLMError, SystemBlock
 from xiaobrain.speaker.base import Speaker, Utterance
@@ -50,6 +58,8 @@ class FakeLLM(LLM):
         self.fail: LLMError | None = None
         #: Seconds a distillation takes, so that two of them can overlap.
         self.delay = 0.0
+        #: Seconds before the first words of a reply.
+        self.thinking = 0.0
         self.systems: list[list[SystemBlock]] = []
         self.messages: list[list[ChatMessage]] = []
         self.prompts: list[str] = []
@@ -60,6 +70,7 @@ class FakeLLM(LLM):
         self.messages.append(messages)
         if self.fail:
             raise self.fail
+        await asyncio.sleep(self.thinking)
         for start in range(0, len(self.reply), 5):
             yield self.reply[start : start + 5]
 
@@ -142,7 +153,10 @@ class AdminCase(unittest.IsolatedAsyncioTestCase):
 
     async def serve(self, speaker: Speaker | None = None, status=None) -> TestClient:
         app = create_app(self.settings, self.store, self.brain, speaker, status)
-        client = TestClient(TestServer(app))  # 127.0.0.1, port 0
+        server = TestServer(app)  # 127.0.0.1, port 0
+        # Connections are treated as by the real server (`start_admin`).
+        await server.start_server(**SERVER_OPTIONS)
+        client = TestClient(server)
         await client.start_server()
         self.addAsyncCleanup(client.close)
         return client
@@ -493,19 +507,61 @@ class DocumentTests(AdminCase):
             self.assertEqual((status, doc["chars"]), (200, 500_000))
         self.assertEqual([doc.text for doc in self.store.documents()], [text, text])
 
-    async def test_body_over_the_size_limit_is_413(self):
+    async def test_bodies_over_the_size_limits_are_413(self):
         self.settings.document_token_budget = 10**9
         text = "a" * (MAX_BODY_BYTES + 1)
-        form = browser_form(("file", "huge.txt", text.encode()))
         as_json = json.dumps({"name": "huge", "text": text}).encode()
-        for body, headers in ((as_json, {}), (form["data"], form["headers"])):
-            # A file object, as aiohttp asks for a body this large.
-            status, data = await self.call(
-                "POST", "/api/documents", data=io.BytesIO(body), headers=headers
+
+        async def in_pieces():  # without a Content-Length to judge by
+            for start in range(0, len(as_json), 1 << 16):
+                yield as_json[start : start + (1 << 16)]
+
+        for body in (io.BytesIO(as_json), in_pieces()):
+            status, data = await self.call("POST", "/api/documents", data=body)
+            self.assertEqual(
+                (status, data), (413, {"error": "The request is larger than 4 MB."})
             )
-            self.assertEqual(status, 413)
-            self.assertIn(f"body size {MAX_BODY_BYTES} exceeded", data["error"])
         self.assertEqual(self.store.documents(), [])
+        # A file may be larger than that: a PDF is mostly layout and pictures.
+        form = browser_form(("file", "big.txt", text.encode()))
+        status, data = await self.call(
+            "POST",
+            "/api/documents",
+            data=io.BytesIO(form["data"]),
+            headers=form["headers"],
+        )
+        self.assertEqual(status, 200, data)
+        form = browser_form(("file", "huge.txt", b"a" * (MAX_UPLOAD_BYTES + 1)))
+        status, data = await self.call(
+            "POST",
+            "/api/documents",
+            data=io.BytesIO(form["data"]),
+            headers=form["headers"],
+        )
+        self.assertEqual(status, 413)
+        self.assertIn("larger than 20 MB", data["error"])
+        self.assertEqual([doc.name for doc in self.store.documents()], ["big.txt"])
+
+    async def test_a_pdf_that_expands_beyond_the_budget_is_refused_early(self):
+        self.settings.document_token_budget = 50
+        form = browser_form(("file", "manual.pdf", tiny_pdf("x" * 500)))
+        status, data = await self.call("POST", "/api/documents", **form)
+        self.assertEqual(status, 415)
+        self.assertIn("more text than can be kept", data["error"])
+        self.assertEqual(self.store.documents(), [])
+
+    async def test_names_and_notes_have_a_length_limit(self):
+        long_name = "名" * (MAX_NOTE_CHARS + 1)
+        form = browser_form(("file", long_name + ".txt", "内容".encode()))
+        requests = (
+            ("/api/documents", {"json": {"name": long_name, "text": "内容"}}),
+            ("/api/documents", form),
+            ("/api/memories", {"json": {"text": "记" * (MAX_NOTE_CHARS + 1)}}),
+        )
+        for path, options in requests:
+            status, data = await self.call("POST", path, **options)
+            self.assertEqual(status, 413, data)
+        self.assertEqual((self.store.documents(), self.store.memories()), ([], []))
 
     async def test_bytes_that_are_not_utf8_text_are_415(self):
         uploads = {
@@ -697,7 +753,7 @@ class MemoryTests(AdminCase):
             summary="小明介绍了自己。", add=["家里有人叫小明。"], update=[], remove=[]
         )
         status, data = await self.call("POST", "/api/memories/consolidate")
-        self.assertEqual((status, data), (200, {"distilled": 1, "pending": 0}))
+        self.assertEqual((status, data), (200, self.report(distilled=1)))
         self.assertIn("记住，我叫小明", self.llm.prompts[-1])
         self.assertIn("[1] 家里有一只猫。", self.llm.prompts[-1])
 
@@ -709,7 +765,7 @@ class MemoryTests(AdminCase):
         # Nothing is left to distill.
         self.assertEqual(
             await self.call("POST", "/api/memories/consolidate"),
-            (200, {"distilled": 0, "pending": 0}),
+            (200, self.report()),
         )
         # The next conversation starts with what was distilled.
         await self.call("POST", "/api/ask", json={"text": "我叫什么"})
@@ -741,7 +797,64 @@ class MemoryTests(AdminCase):
         self.llm.fail = LLMError("the model is unreachable")
         with self.assertLogs("xiaobrain.brain", "WARNING"):
             status, data = await self.call("POST", "/api/memories/consolidate")
-        self.assertEqual((status, data), (200, {"distilled": 0, "pending": 1}))
+        self.assertEqual((status, data), (200, self.report(failed=1)))
+
+    async def test_consolidate_tells_a_failure_from_what_it_left_alone(self):
+        # Neither of these is a failure, and the log has nothing about them.
+        await self.call("POST", "/api/ask", json={"text": "你好"})
+        self.settings.memory_enabled = False
+        self.assertEqual(
+            await self.call("POST", "/api/memories/consolidate"),
+            (200, self.report(memory_enabled=False)),
+        )
+        self.settings.memory_enabled = True
+        self.llm.thinking = 0.2  # an answer that is still being given
+        asking = asyncio.create_task(
+            self.call("POST", "/api/ask", json={"text": "讲个故事"})
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            await self.call("POST", "/api/memories/consolidate"),
+            (200, self.report(in_use=1)),
+        )
+        await asking
+        self.assertEqual(self.llm.prompts, [])
+
+    async def test_a_memory_edited_while_distilling_keeps_the_edit(self):
+        await self.call("POST", "/api/memories", json={"text": "主人住在上海"})
+        await self.call("POST", "/api/memories", json={"text": "主人养了一只狗"})
+        await self.call("POST", "/api/ask", json={"text": "我搬家了"})
+        self.llm.delay = 0.2
+        self.llm.update = MemoryUpdate(
+            summary="主人搬家了。",
+            add=[],
+            update=[MemoryEdit(id=1, text="主人住在北京")],
+            remove=[2],
+        )
+        distilling = asyncio.create_task(self.call("POST", "/api/memories/consolidate"))
+        await asyncio.sleep(0.05)  # the model is at work on the old list
+        status, _ = await self.call(
+            "PUT", "/api/memories/1", json={"text": "主人住在北京朝阳区"}
+        )
+        self.assertEqual(status, 200)
+        status, _ = await self.call(
+            "PUT", "/api/memories/2", json={"text": "主人养了一只猫"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(await distilling, (200, self.report(distilled=1)))
+        self.assertEqual(
+            [memory.text for memory in self.store.memories()],
+            ["主人住在北京朝阳区", "主人养了一只猫"],
+        )
+
+    @staticmethod
+    def report(distilled=0, failed=0, in_use=0, memory_enabled=True):
+        return {
+            "memory_enabled": memory_enabled,
+            "distilled": distilled,
+            "failed": failed,
+            "in_use": in_use,
+        }
 
 
 class ConversationTests(AdminCase):
@@ -907,6 +1020,24 @@ class SpeakerTests(AdminCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.speaker.said, [])
 
+    async def test_what_is_said_or_asked_has_a_length_limit(self):
+        # The speaker would be busy for minutes, and a question is sent along
+        # with every later one of its conversation.
+        status, data = await self.call(
+            "POST", "/api/say", json={"text": "说" * (MAX_SAY_CHARS + 1)}
+        )
+        self.assertEqual(status, 413)
+        self.assertIn(f"the most is {MAX_SAY_CHARS}", data["error"])
+        status, data = await self.call(
+            "POST", "/api/ask", json={"text": "问" * (MAX_ASK_CHARS + 1)}
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual((self.speaker.said, self.llm.messages), ([], []))
+        status, _ = await self.call(
+            "POST", "/api/say", json={"text": "说" * MAX_SAY_CHARS}
+        )
+        self.assertEqual(status, 200)
+
 
 class StatusTests(AdminCase):
     async def test_status(self):
@@ -988,6 +1119,7 @@ class StartAdminTests(AdminCase):
         app = create_app(self.settings, self.store, self.brain)
         with self.assertLogs("xiaobrain.admin", "INFO") as logs:
             runner = await start_admin(app, self.settings)
+        self.runner = runner
         self.addAsyncCleanup(runner.cleanup)
         url = f"http://127.0.0.1:{bound_port(runner)}"
         self.assertEqual(
@@ -1003,6 +1135,62 @@ class StartAdminTests(AdminCase):
                 self.assertEqual(await response.json(), {"ok": True})
             async with session.get(url + "/api/status") as response:
                 self.assertEqual(response.status, 401)
+
+    async def test_compressed_bodies_are_not_inflated(self):
+        # Four megabytes that travel as a few kilobytes: inflating them is
+        # work on the loop that listens to the speaker, for anyone who asks.
+        url = await self.start()
+        bomb = gzip.compress(json.dumps({"text": "a" * (4 << 20)}).encode())
+        self.assertLess(len(bomb), 10_000)
+        packed = {"Content-Encoding": "gzip", "Content-Type": "application/json"}
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        async with aiohttp.ClientSession() as session:
+            for headers, expected in ((packed, 401), ({**packed, **auth}, 415)):
+                async with session.post(
+                    url + "/api/ask", data=bomb, headers=headers
+                ) as response:
+                    self.assertEqual(response.status, expected)
+                    reply = await response.json()
+            self.assertEqual(reply, {"error": "Send the request body uncompressed."})
+        self.assertEqual(self.llm.messages, [])
+
+    async def test_stopping_lets_a_request_finish(self):
+        url = await self.start()
+        self.llm.thinking = 0.2
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        async with aiohttp.ClientSession() as session:
+            asking = asyncio.create_task(
+                session.post(url + "/api/ask", json={"text": "你好"}, headers=auth)
+            )
+            while not self.runner.app[RUNNING]:
+                await asyncio.sleep(0.01)
+            await stop_admin(self.runner, grace=5)
+            response = await asking
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())["reply"], self.llm.reply)
+        self.assertEqual(
+            [t.role for t in self.store.recent_turns()], ["user", "assistant"]
+        )
+
+    async def test_stopping_ends_a_request_that_takes_too_long(self):
+        url = await self.start()
+        self.llm.thinking = 60
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        async with aiohttp.ClientSession() as session:
+            asking = asyncio.create_task(
+                session.post(url + "/api/ask", json={"text": "你好"}, headers=auth)
+            )
+            while not self.runner.app[RUNNING]:
+                await asyncio.sleep(0.01)
+            started = asyncio.get_running_loop().time()
+            await stop_admin(self.runner, grace=0.1)
+            self.assertLess(asyncio.get_running_loop().time() - started, 2)
+            # Nothing is running any more: the caller may close the store and
+            # the model client, which the request was using.
+            self.assertEqual(self.runner.app[RUNNING], set())
+            self.assertEqual([t.role for t in self.store.recent_turns()], ["user"])
+            with self.assertRaises(aiohttp.ClientError):
+                await asking
 
     async def test_service_log_gets_changes_and_failures_only(self):
         url = await self.start()

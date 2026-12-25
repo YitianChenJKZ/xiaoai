@@ -1,21 +1,36 @@
-# Settings for xiaobrain. Every key is optional; each can also be given as the
-# environment variable XIAOBRAIN_<KEY>. Run with: xiaobrain --config xiaobrain.yaml run
+# Settings for xiaobrain. Every key is optional, and all of them are listed
+# here with their defaults. Each can also be given as the environment variable
+# XIAOBRAIN_<KEY>, which wins over this file.
+# Run with: xiaobrain --config xiaobrain.yaml run
+#
+# Values are taken as written: text needs no quotes unless it contains ": " or
+# starts with a character YAML treats specially (such as * & ! % @ `).
 
 # --- model ---
 provider: claude            # claude or openai
 # model: claude-opus-5-6    # default: claude-opus-5-6, or gpt-6.3-astra for openai
-# api_key: ""               # default: ANTHROPIC_API_KEY / OPENAI_API_KEY
-# effort: low               # reasoning effort; lower answers sooner
+# api_key:                  # default: ANTHROPIC_API_KEY / OPENAI_API_KEY from the environment
+# api_base:                 # only for a gateway or proxy in front of the provider
+# effort: low               # reasoning effort; lower answers sooner. `default` leaves it to the provider
+# max_tokens: 8000          # upper bound for one reply, thinking included
 # reply_timeout: 30         # seconds to wait for the first words before apologising
+# memory_model:             # model for distilling memories (default: the same model)
+# fallbacks: true           # Claude: retry a declined request on another Claude model
 # assistant_name: Claude    # how the assistant refers to itself (default follows the provider)
-persona: ""                 # extra instructions, e.g. who lives in the home
-timezone: Asia/Shanghai
+# persona:                  # extra instructions, e.g. who lives in the home
+timezone: Asia/Shanghai     # for the time the assistant sees; default: the host's zone
 
 # --- speaker ---
 # With one speaker on the account nothing is needed here.
-# hardware: LX06
-# mi_did: ""
-# device_name: ""
+# account:                  # only for logging in without `xiaobrain login`; also MI_USER
+# password:                 # also MI_PASS
+# token_path:               # default: <data_dir>/mi.token
+# hardware:                 # speaker model, e.g. LX06; detected from the account
+# mi_did:                   # picks one speaker by its device id; also MI_DID
+# device_name:              # picks one speaker by (part of) its name
+# tts_via: auto             # auto, ubus or command: how the speaker is made to talk
+# poll_interval: 1          # seconds between looks at the conversation history
+# wake_word: 小爱同学
 continuous: true            # keep listening after each answer, no wake word needed
 mute_native: true           # cut off the built-in assistant's own answer
 
@@ -28,10 +43,14 @@ keywords: ["请问", "请", "帮我"]
 # --- memory and context ---
 data_dir: ./xiaobrain-data
 session_idle_minutes: 10    # a pause this long ends a conversation and saves memories
+# history_messages: 200     # messages of the current conversation sent along with each question
 memory_enabled: true
+# max_memories: 200
+# recent_summaries: 5       # how many earlier conversations are summarised in each request
 document_token_budget: 150000
 
 # --- admin page ---
 admin_host: 127.0.0.1
 admin_port: 8080
-admin_token: ""             # set a long random string to enable the admin page
+# admin_token:              # set a long random string to enable the admin page
+# verbose: false

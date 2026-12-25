@@ -2,7 +2,9 @@
 # Run from the repository root, where this file lives:
 #   fly launch --no-deploy --copy-config
 #   fly volumes create xiaobrain_data --size 1
-#   fly secrets set ANTHROPIC_API_KEY=... XIAOBRAIN_MI_TOKEN=... XIAOBRAIN_ADMIN_TOKEN=...
+#   fly secrets set ANTHROPIC_API_KEY=... XIAOBRAIN_ADMIN_TOKEN=...
+#   fly secrets set XIAOBRAIN_MI_TOKEN="$(base64 < xiaobrain-data/mi.token | tr -d '\n')"
+# (the second line stores what `xiaobrain login --export` prints, without pasting it)
 #   fly deploy
 app = "xiaobrain-change-me"
 primary_region = "hkg"

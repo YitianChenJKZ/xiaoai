@@ -212,6 +212,15 @@ class ClaudeTests(StoppingEarly, BackendCase):
 
     async def test_no_fallback_when_switched_off_or_unsupported_by_the_model(self):
         self.assertNotIn("claude-haiku-5-5", FALLBACK_MODELS)
+        # The provider's list of models with server-side fallback.
+        self.assertEqual(
+            sorted(FALLBACK_MODELS),
+            sorted(
+                "claude-fable-5-2 claude-mythos-5-2 claude-fable-5-1 claude-mythos-5-1 "
+                "claude-fable-5 claude-opus-5-6 claude-opus-5-5 claude-opus-5 "
+                "claude-sonnet-5-6 claude-sonnet-5-5".split()
+            ),
+        )
         for overrides in ({"fallbacks": False}, {"model": "claude-haiku-5-5"}):
             with self.subTest(**overrides):
                 await collect(self.backend(**overrides))
@@ -371,9 +380,163 @@ class ClaudeTests(StoppingEarly, BackendCase):
         self.fake.reply = REMINDER_JSON
         llm = self.backend(memory_model="claude-haiku-5-5")
         await llm.extract("Extract the reminder.", "半小时后买牛奶", Reminder)
-        self.assertEqual(self.fake.requests[-1].body["model"], "claude-haiku-5-5")
+        headers, body = self.fake.requests[-1]
+        self.assertEqual(body["model"], "claude-haiku-5-5")
+        # That model takes no server-side fallback, so none is asked for.
+        self.assertNotIn("fallbacks", body)
+        self.assertNotIn("server-side-fallback", headers.get("anthropic-beta", ""))
         await collect(llm)
         self.assertEqual(self.fake.requests[-1].body["model"], "claude-opus-5-6")
+
+    async def test_extract_has_a_fallback_of_its_own(self):
+        # Memory distillation is background work; without a fallback, a
+        # conversation the first model declines to read never becomes memory.
+        handover = {
+            "type": "fallback",
+            "from": {"model": "claude-opus-5-6"},
+            "to": {"model": "claude-opus-4-8"},
+            "trigger": {"type": "refusal", "category": None},
+        }
+        self.fake.reply = {
+            "model": "claude-opus-4-8",
+            "content": [handover, {"type": "text", "text": REMINDER_JSON}],
+        }
+        llm = self.backend()
+        result = await llm.extract("Extract the reminder.", "半小时后买牛奶", Reminder)
+        self.assertEqual(result, REMINDER)
+        self.assertEqual(llm.last_usage["served_by"], "claude-opus-4-8")
+        headers, body = self.fake.requests[-1]
+        self.assertEqual(body["fallbacks"], "default")
+        self.assertIn("server-side-fallback-2026-07-01", headers["anthropic-beta"])
+        self.assertEqual(body["output_config"]["format"]["type"], "json_schema")
+        # A dated name of a model on the list counts as that model.
+        await self.backend(memory_model="claude-sonnet-5-6-20260901").extract(
+            "Extract the reminder.", "半小时后买牛奶", Reminder
+        )
+        self.assertEqual(self.fake.requests[-1].body["fallbacks"], "default")
+
+    async def test_a_fallback_model_continues_the_same_reply(self):
+        # The documented stream for a request declined part way through: the
+        # open block closes, a `fallback` block arrives without deltas, and
+        # the fallback model continues from the text already sent. Nothing is
+        # withdrawn, so the reply is all of the text, in order.
+        def text(index: int, words: str) -> list[tuple[str, dict]]:
+            start = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": words}
+            return [
+                (
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": start,
+                    },
+                ),
+                (
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": index, "delta": delta},
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": index}),
+            ]
+
+        usage = {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 1,
+        }
+        message = {
+            "id": "msg_fake_handover",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": usage,
+        }
+        handover = {
+            "type": "fallback",
+            "from": {"model": "claude-opus-5-6"},
+            "to": {"model": "claude-opus-4-8"},
+            "trigger": {"type": "refusal", "category": "cyber"},
+        }
+
+        def events(stop_reason: str) -> list[tuple[str, dict]]:
+            stop = {"stop_reason": stop_reason, "stop_sequence": None}
+            if stop_reason == "refusal":
+                stop["stop_details"] = {"type": "refusal", "category": "cyber"}
+            return [
+                ("message_start", {"type": "message_start", "message": message}),
+                *text(0, "先检查每一次写入缓冲区的长度，"),
+                (
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": handover,
+                    },
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+                *text(2, "再换用更安全的函数。"),
+                (
+                    "message_delta",
+                    {
+                        "type": "message_delta",
+                        "delta": stop,
+                        "usage": {**usage, "output_tokens": 30},
+                    },
+                ),
+                ("message_stop", {"type": "message_stop"}),
+            ]
+
+        llm = self.backend()
+        self.fake.reply = {"events": events("end_turn")}
+        self.assertEqual(
+            "".join(await collect(llm)),
+            "先检查每一次写入缓冲区的长度，再换用更安全的函数。",
+        )
+        # The message still names the model that began; the log should name
+        # the one that finished.
+        self.assertEqual(llm.last_usage["served_by"], "claude-opus-4-8")
+        self.assertEqual(llm.last_usage["output_tokens"], 30)
+        # Every model may still decline: then nobody answered.
+        self.fake.reply = {"events": events("refusal")}
+        pieces, error = await self.failing_stream(llm, LLMRefused)
+        self.assertIn("cyber", str(error))
+
+    async def test_a_server_that_is_not_the_api_is_named_as_such(self):
+        # A proxy's sign-in page, or an address that serves something else.
+        replies: dict[str, Any] = {
+            "web page": {"raw": "<html><body>Please sign in</body></html>"},
+            "empty": {"raw": ""},
+            "other json": {"raw": '{"ok": true}', "content_type": "application/json"},
+            "a list": {"raw": "[1, 2]", "content_type": "application/json"},
+            "broken events": {
+                "raw": "event: message_start\ndata: {not json\n\n",
+                "content_type": "text/event-stream",
+            },
+        }
+        llm = self.backend()
+        for name, reply in replies.items():
+            self.fake.reply = reply
+            for label, call in (
+                ("stream", lambda: collect(llm)),
+                ("extract", lambda: llm.extract("Extract.", "…", Reminder)),
+            ):
+                with (
+                    self.subTest(name, call=label),
+                    # The traceback is for `--verbose`; the error stays one line.
+                    self.assertNoLogs("xiaobrain.llm", "INFO"),
+                    self.assertLogs("xiaobrain.llm", "DEBUG"),
+                ):
+                    with self.assertRaises(LLMError) as caught:
+                        await call()
+                    self.assertNotIsInstance(caught.exception, LLMRefused)
+                    self.assertIn(
+                        "did not answer like the Claude API", str(caught.exception)
+                    )
+                    self.assertIn("api_base", str(caught.exception))
 
     async def test_extract_rejects_unusable_output(self):
         refusal = {"type": "refusal", "category": "cyber"}
@@ -607,6 +770,39 @@ class OpenAITests(StoppingEarly, BackendCase):
         error = translate_openai_error(openai.APITimeoutError(request=request))
         self.assertEqual(str(error), "OpenAI did not answer in time.")
         self.assertNotIsInstance(error, LLMRefused)
+
+    async def test_a_server_that_is_not_the_api_is_named_as_such(self):
+        # A proxy's sign-in page, or a server that only speaks chat completions.
+        chunk = '{"id":"x","object":"chat.completion.chunk","choices":[{"delta":{"content":"hi"}}]}'
+        replies: dict[str, Any] = {
+            "web page": {"raw": "<html><body>Please sign in</body></html>"},
+            "empty": {"raw": ""},
+            "other json": {"raw": '{"ok": true}', "content_type": "application/json"},
+            "a list": {"raw": "[1, 2]", "content_type": "application/json"},
+            "broken events": {
+                "raw": "event: response.created\ndata: {not json\n\n",
+                "content_type": "text/event-stream",
+            },
+            "chat completions": {
+                "raw": f"data: {chunk}\n\ndata: [DONE]\n\n",
+                "content_type": "text/event-stream",
+            },
+        }
+        llm = self.backend()
+        for name, reply in replies.items():
+            self.fake.reply = reply
+            for label, call in (
+                ("stream", lambda: collect(llm)),
+                ("extract", lambda: llm.extract("Extract.", "…", Reminder)),
+            ):
+                with self.subTest(name, call=label):
+                    with self.assertRaises(LLMError) as caught:
+                        await call()
+                    self.assertNotIsInstance(caught.exception, LLMRefused)
+                    self.assertIn(
+                        "did not answer like the OpenAI API", str(caught.exception)
+                    )
+                    self.assertIn("api_base", str(caught.exception))
 
     async def test_wrong_api_base_is_reported_as_not_found(self):
         llm = self.backend(api_base=f"{self.fake.base_url}/elsewhere")
