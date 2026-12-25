@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -40,6 +41,17 @@ MEMORY_UPDATE = {
     "update": [],
     "remove": [],
 }
+
+
+_AMBIENT = re.compile(r"^(ANTHROPIC|OPENAI|XIAOBRAIN)_|_PROXY$", re.IGNORECASE)
+
+
+def isolate(test: unittest.TestCase) -> None:
+    """Keep the developer's own keys, settings and proxies out of the test."""
+    env = {k: v for k, v in os.environ.items() if not _AMBIENT.search(k)}
+    patcher = patch.dict(os.environ, {**env, "NO_PROXY": "*"}, clear=True)
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def is_extraction(body: dict) -> bool:
@@ -74,9 +86,7 @@ class Household:
             "poll_interval": 0.02,
         }
         self.settings = Settings(**{**defaults, **options})
-        self.store = Store(
-            self.settings.db_path, self.settings.data_path / "transcripts"
-        )
+        self.store = cli.open_store(self.settings)
         self.llm = get_llm(self.settings)
         self.brain = Brain(self.settings, self.store, self.llm)
         self.speaker = XiaomiSpeaker(self.settings, session=cloud.session())
@@ -109,16 +119,22 @@ class Household:
 
     async def say_to_speaker(self, query: str, answer: str = "小爱自己的回答") -> None:
         """A person speaks; wait until the service has dealt with it."""
-        heard = len(self.store.recent_utterances(500))
+        before = len(self.store.recent_utterances(500))
         self.cloud.hear(query, answer)
-        await self.until(
-            lambda: len(self.store.recent_utterances(500)) > heard, f"hearing {query!r}"
-        )
+
+        def logged() -> bool:
+            # Not just "something new": the wake-up after the previous answer
+            # also arrives as an utterance, a moment later.
+            new = self.store.recent_utterances(500)[before:]
+            return any(u["query"] == query for u in new)
+
+        await self.until(logged, f"hearing {query!r}")
         await self.engine.idle()
 
 
 class EndToEnd(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        isolate(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data = Path(self.tmp.name) / "data"
@@ -225,6 +241,8 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         again = Household(self, cloud, server, provider, self.data, password="")
         await again.start()
         self.assertEqual(cloud.password_logins, logins)  # the saved token was enough
+        # Every login, renewals included, came from the same device identity.
+        self.assertEqual(len(set(cloud.login_device_ids)), 1)
         asked = len(server.requests)
         await again.say_to_speaker("我什么时候看牙医来着")
         self.assertEqual(cloud.spoken[-1], "你一月一日上午要去看牙医。")
@@ -328,6 +346,7 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
     """`xiaobrain run` as wired in the CLI, managed through its admin API."""
 
     async def test_service_with_admin_api(self):
+        isolate(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cloud = FakeMiCloud()
@@ -448,6 +467,7 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
 
 class CommandLine(unittest.IsolatedAsyncioTestCase):
     async def test_ask_and_log_through_the_real_entry_point(self):
+        isolate(self)
         async with FakeAnthropic(reply="我是 Claude，很高兴认识你。") as server:
             with tempfile.TemporaryDirectory() as tmp:
                 env = {

@@ -71,6 +71,9 @@ class Engine:
         self.speaker = speaker
         self._native = [re.compile(p, re.IGNORECASE) for p in settings.native_patterns]
         self._answer: asyncio.Task[None] | None = None
+        #: Held while an utterance is being dealt with, so `idle` sees the answer
+        #: it started and not the one it replaced.
+        self._handling = asyncio.Lock()
         self.started_ms = 0
         self.answered = 0
         self.state = "starting"
@@ -140,28 +143,31 @@ class Engine:
                 return
 
     async def handle(self, utterance: Utterance) -> None:
-        route, query = self.route(utterance.text)
-        self.store.log_utterance(
-            utterance.ts_ms,
-            utterance.text,
-            utterance.native_answer,
-            route,
-            utterance.raw,
-        )
-        log.info("Heard %r -> %s", utterance.text, route)
-        if route == ROUTE_IGNORE:
-            return
-        # Anything a person says ends the answer in progress.
-        await self._stop(self._answer)
-        self._answer = None
-        if route == ROUTE_MODEL:
-            self._answer = asyncio.create_task(self._respond(query))
+        async with self._handling:
+            route, query = self.route(utterance.text)
+            self.store.log_utterance(
+                utterance.ts_ms,
+                utterance.text,
+                utterance.native_answer,
+                route,
+                utterance.raw,
+            )
+            log.info("Heard %r -> %s", utterance.text, route)
+            if route == ROUTE_IGNORE:
+                return
+            # Anything a person says ends the answer in progress.
+            await self._stop(self._answer)
+            self._answer = None
+            if route == ROUTE_MODEL:
+                self._answer = asyncio.create_task(self._respond(query))
 
     async def idle(self) -> None:
         """Wait until the answer in progress, if any, has been spoken."""
-        if self._answer:
+        async with self._handling:
+            answer = self._answer
+        if answer:
             with suppress(asyncio.CancelledError):
-                await self._answer
+                await answer
 
     @staticmethod
     async def _stop(task: asyncio.Task[Any] | None) -> None:
@@ -220,8 +226,13 @@ class Engine:
                 outbox.put(piece)
         except asyncio.CancelledError:
             raise
-        except Exception as error:
+        except LLMError as error:
             outbox.finish(error)
+        except Exception as error:
+            # Anything else a backend throws (a proxy answering with a web page,
+            # credentials that stopped loading) is still "no answer".
+            log.exception("The model backend failed unexpectedly")
+            outbox.finish(LLMError(f"unexpected failure: {error!r}"))
         else:
             outbox.finish()
 

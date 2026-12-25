@@ -16,7 +16,7 @@ from xiaobrain.prompt import (
     get_timezone,
     render_user,
 )
-from xiaobrain.store import Session, Store, export_memory_markdown, now_ms
+from xiaobrain.store import Session, Store, now_ms
 from xiaobrain.text import speech_chunks
 
 log = logging.getLogger("xiaobrain.brain")
@@ -68,6 +68,9 @@ class Brain:
         self.llm = llm
         self.tz = get_timezone(settings)
         self._failed: dict[int, int] = {}
+        #: Sessions with an answer still being spoken; they are not distilled yet.
+        self._answering: dict[int, int] = {}
+        self._distilling = asyncio.Lock()
 
     @property
     def idle_ms(self) -> int:
@@ -100,7 +103,15 @@ class Brain:
             ),
         )
         turns = self.store.session_turns(session_id, self.settings.history_messages)
+        self._answering[session_id] = self._answering.get(session_id, 0) + 1
         return PendingReply(self, session_id, system, build_messages(turns, self.tz))
+
+    def _answered(self, session_id: int) -> None:
+        left = self._answering.get(session_id, 0) - 1
+        if left > 0:
+            self._answering[session_id] = left
+        else:
+            self._answering.pop(session_id, None)
 
     async def reply(
         self, query: str, ts_ms: int | None = None, source: str = "speaker"
@@ -118,19 +129,26 @@ class Brain:
 
     # --- long-term memory -----------------------------------------------
     async def consolidate_due(self, force: bool = False) -> int:
-        """Distill every session that has gone quiet. Returns how many were done."""
-        cutoff = now_ms() + 1 if force else now_ms() - self.idle_ms
-        done = 0
-        for session in self.store.sessions_to_consolidate(cutoff):
-            if self._failed.get(session.id, 0) >= 3 and not force:
-                continue
-            try:
-                await self.consolidate(session)
-                done += 1
-            except LLMError as error:
-                self._failed[session.id] = self._failed.get(session.id, 0) + 1
-                log.warning("Could not distill session %s: %s", session.id, error)
-        return done
+        """Distill every session that has gone quiet. Returns how many were done.
+
+        ``force`` also takes sessions that are still within the idle window, but
+        never one whose answer is still being spoken.
+        """
+        async with self._distilling:  # two runs would save each memory twice
+            cutoff = now_ms() + 1 if force else now_ms() - self.idle_ms
+            done = 0
+            for session in self.store.sessions_to_consolidate(cutoff):
+                if session.id in self._answering:
+                    continue
+                if self._failed.get(session.id, 0) >= 3 and not force:
+                    continue
+                try:
+                    await self.consolidate(session)
+                    done += 1
+                except LLMError as error:
+                    self._failed[session.id] = self._failed.get(session.id, 0) + 1
+                    log.warning("Could not distill session %s: %s", session.id, error)
+            return done
 
     async def consolidate(self, session: Session) -> MemoryUpdate | None:
         turns = self.store.session_turns(session.id)
@@ -170,7 +188,6 @@ class Brain:
                 texts.add(text)
         self.store.finish_session(session.id, update.summary.strip())
         self._failed.pop(session.id, None)
-        self._export()
         log.info(
             "Session %s distilled: +%d ~%d -%d memories",
             session.id,
@@ -188,12 +205,6 @@ class Brain:
             except Exception:  # keep the loop alive whatever a session contains
                 log.exception("Memory maintenance failed")
             await asyncio.sleep(interval)
-
-    def _export(self) -> None:
-        if self.store.path == ":memory:":
-            return
-        path = self.settings.data_path / "memory.md"
-        path.write_text(export_memory_markdown(self.store.memories()), encoding="utf-8")
 
 
 class PendingReply:
@@ -232,6 +243,7 @@ class PendingReply:
         if self._committed:
             return
         self._committed = True
+        self.brain._answered(self.session_id)
         produced = "".join(self.produced).strip()
         text = produced if heard is None else heard.strip()
         if not text:

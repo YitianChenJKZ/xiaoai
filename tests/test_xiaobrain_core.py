@@ -95,7 +95,11 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
     def make(self, **options):
         settings = Settings(data_dir=self.tmp.name, timezone="UTC", **options)
-        store = Store(settings.db_path, settings.data_path / "transcripts")
+        store = Store(
+            settings.db_path,
+            settings.data_path / "transcripts",
+            settings.data_path / "memory.md",
+        )
         self.addCleanup(store.close)
         llm = FakeLLM()
         return settings, store, llm, Brain(settings, store, llm)
@@ -147,6 +151,20 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.keywords, ["请", "帮我"])
             self.assertEqual(settings.max_tokens, 7)
             self.assertEqual(settings.hardware, "LX06")
+            # YAML reads unquoted digits and `off` as a number and a boolean.
+            path.write_text("mi_did: 123456789\nsession_idle_minutes: 3\n")
+            typed = Settings.load(path, env={})
+            self.assertEqual(
+                (typed.mi_did, typed.session_idle_minutes), ("123456789", 3.0)
+            )
+            for bad in (
+                "admin_token: off\n",
+                "continuous: 'yes'\n",
+                "max_tokens: many\n",
+            ):
+                path.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "wrong type"):
+                    Settings.load(path, env={})
             path.write_text("no_such_setting: 1\n")
             with self.assertRaises(ValueError):
                 Settings.load(path, env={})
@@ -290,6 +308,29 @@ class BrainTests(Base):
         self.assertIn("主人说了看牙医的安排", system[1].text)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len({t.session_id for t in store.recent_turns()}), 2)
+
+    async def test_distilling_waits_for_the_answer_and_never_runs_twice(self):
+        settings, store, llm, brain = self.make()
+        pending = brain.begin("记住我喜欢喝茶")
+        # "Distill now" while the answer is still being spoken leaves it alone.
+        self.assertEqual(await brain.consolidate_due(force=True), 0)
+        async for _ in pending.pieces():
+            pass
+        pending.commit()
+        llm.update = MemoryUpdate(
+            summary="s", add=["主人喜欢喝茶"], update=[], remove=[]
+        )
+        done = await asyncio.gather(
+            brain.consolidate_due(force=True), brain.consolidate_due(force=True)
+        )
+        self.assertEqual(sorted(done), [0, 1])
+        self.assertEqual([m.text for m in store.memories()], ["主人喜欢喝茶"])
+        self.assertEqual(len(store.session_turns(1)), 2)
+        # The readable copy follows manual edits too.
+        store.add_memory("奶奶对花生过敏", "manual")
+        self.assertIn("花生", (settings.data_path / "memory.md").read_text())
+        store.remove_memory(2)
+        self.assertNotIn("花生", (settings.data_path / "memory.md").read_text())
 
     async def test_failed_consolidation_is_retried_then_parked(self):
         _, store, llm, brain = self.make()

@@ -108,7 +108,12 @@ class Session:
 
 
 class Store:
-    def __init__(self, path: str | Path, transcript_dir: str | Path | None = None):
+    def __init__(
+        self,
+        path: str | Path,
+        transcript_dir: str | Path | None = None,
+        memory_file: str | Path | None = None,
+    ):
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +126,8 @@ class Store:
         self.transcript_dir = Path(transcript_dir) if transcript_dir else None
         if self.transcript_dir:
             self.transcript_dir.mkdir(parents=True, exist_ok=True)
+        #: A readable copy of the memories, rewritten whenever they change.
+        self.memory_file = Path(memory_file) if memory_file else None
 
     def close(self) -> None:
         self.db.close()
@@ -226,6 +233,7 @@ class Store:
             (ts, ts, text.strip(), origin, source_session),
         )
         self.db.commit()
+        self._write_memory_file()
         return int(cursor.lastrowid)
 
     def update_memory(self, memory_id: int, text: str) -> bool:
@@ -234,6 +242,7 @@ class Store:
             (text.strip(), now_ms(), memory_id),
         )
         self.db.commit()
+        self._write_memory_file()
         return cursor.rowcount > 0
 
     def remove_memory(self, memory_id: int) -> bool:
@@ -242,6 +251,7 @@ class Store:
             (now_ms(), memory_id),
         )
         self.db.commit()
+        self._write_memory_file()
         return cursor.rowcount > 0
 
     # --- documents ------------------------------------------------------
@@ -318,6 +328,12 @@ class Store:
         }
 
     # --- helpers --------------------------------------------------------
+    def _write_memory_file(self) -> None:
+        if self.memory_file:
+            self.memory_file.write_text(
+                export_memory_markdown(self.memories()), encoding="utf-8"
+            )
+
     def _append_transcript(
         self, ts_ms: int, label: str, text: str, tz: tzinfo | None
     ) -> None:

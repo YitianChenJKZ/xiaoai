@@ -199,7 +199,40 @@ class Settings:
         if unknown:
             raise ValueError(f"{path}: unknown settings {unknown}")
         # A key left empty in the file means "not set here".
-        return {k: v for k, v in data.items() if v is not None and v != ""}
+        return {
+            key: _check(path, key, str(types[key]), value)
+            for key, value in data.items()
+            if value is not None and value != ""
+        }
+
+
+def _check(path: Path, name: str, kind: str, value: Any) -> Any:
+    """Reject a file value of the wrong type instead of misreading it later.
+
+    YAML turns an unquoted `off` into False and digits into a number, which
+    matters for names, ids and tokens.
+    """
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if "bool" in kind:
+        if isinstance(value, bool):
+            return value
+    elif "list" in kind:
+        items = value if isinstance(value, list) else [value]
+        if all(isinstance(item, str) for item in items):
+            return items
+    elif "int" in kind:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    elif "float" in kind:
+        if number:
+            return float(value)
+    elif isinstance(value, str):
+        return value
+    elif number:
+        return str(value)  # an id or token made of digits
+    raise ValueError(
+        f"{path}: `{name}` has the wrong type ({value!r}); " "put text values in quotes"
+    )
 
 
 def _coerce(name: str, kind: str, raw: str) -> Any:

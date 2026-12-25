@@ -90,7 +90,11 @@ def load_settings(options: argparse.Namespace) -> Settings:
 
 
 def open_store(settings: Settings) -> Store:
-    return Store(settings.db_path, settings.data_path / "transcripts")
+    return Store(
+        settings.db_path,
+        settings.data_path / "transcripts",
+        settings.data_path / "memory.md",
+    )
 
 
 def make_speaker(settings: Settings) -> Any:
