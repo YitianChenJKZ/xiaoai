@@ -173,6 +173,20 @@ class Store:
         self._append_transcript(ts_ms, label or role, text, tz)
         return int(cursor.lastrowid)
 
+    def mark_turn(self, turn_id: int, **meta: Any) -> None:
+        """Add facts about a turn after the event, such as how it ended."""
+        row = self.db.execute(
+            "SELECT meta FROM turns WHERE id = ?", (turn_id,)
+        ).fetchone()
+        if row is None:
+            return
+        merged = {**json.loads(row["meta"]), **meta}
+        self.db.execute(
+            "UPDATE turns SET meta = ? WHERE id = ?",
+            (json.dumps(merged, ensure_ascii=False), turn_id),
+        )
+        self.db.commit()
+
     def session_turns(self, session_id: int, limit: int | None = None) -> list[Turn]:
         rows = self.db.execute(
             "SELECT * FROM turns WHERE session_id = ? ORDER BY id DESC"

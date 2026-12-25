@@ -100,6 +100,8 @@ class Settings:
     #: Reasoning effort. ``None`` means the provider default chosen in ``__post_init__``.
     effort: str | None = None
     max_tokens: int = 8000
+    #: Seconds to wait for the first words of a reply before apologising.
+    reply_timeout: float = 30.0
     #: Model used for memory consolidation. Defaults to ``model``.
     memory_model: str = ""
     #: Ask the API to retry a declined request on another model (Claude only).

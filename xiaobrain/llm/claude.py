@@ -31,6 +31,12 @@ FALLBACK_MODELS = frozenset(
     }
 )
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+#: Per-request limits for a spoken reply: seconds to connect, and seconds of
+#: silence allowed between pieces of the stream.
+REPLY_TIMEOUT = anthropic.Timeout(60.0, connect=10.0)
+#: What the SDK's helpers raise when a 200 response is not the API at all, such
+#: as a login page from a proxy or a captive portal.
+NOT_THE_API = (AssertionError, AttributeError, TypeError, RuntimeError, KeyError)
 CACHE = {"type": "ephemeral"}
 
 
@@ -85,34 +91,45 @@ class ClaudeLLM(LLM):
         }
         if config := self._output_config():
             request["output_config"] = config
+        # Someone is waiting in front of a speaker: retry once and give up on a
+        # stalled connection, instead of the SDK's patient defaults.
+        client = self.client.with_options(max_retries=1, timeout=REPLY_TIMEOUT)
         if self.settings.fallbacks and self.model in FALLBACK_MODELS:
-            return self.client.beta.messages.stream(
+            return client.beta.messages.stream(
                 **request, betas=[FALLBACK_BETA], fallbacks="default"
             )
-        return self.client.messages.stream(**request)
+        return client.messages.stream(**request)
 
     async def stream(
         self, system: list[SystemBlock], messages: list[ChatMessage]
     ) -> AsyncIterator[str]:
+        said = False
         try:
             async with self._stream_manager(system, messages) as stream:
                 async for text in stream.text_stream:
+                    said = said or bool(text.strip())
                     yield text
                 final = await stream.get_final_message()
-        except anthropic.APIError as error:
+        except anthropic.AnthropicError as error:
             raise _translate(error) from error
+        except NOT_THE_API as error:
+            raise _not_the_api(error) from error
         self.last_usage = _usage(final)
-        if final.stop_reason == "refusal":
+        reason = final.stop_reason
+        if reason == "refusal":
             category = getattr(final.stop_details, "category", None)
             raise LLMRefused(f"Claude declined this request (category: {category})")
-        if final.stop_reason == "max_tokens" and not any(
-            block.type == "text" and block.text.strip() for block in final.content
-        ):
-            # Thinking used the whole budget; staying silent would pass for an answer.
-            raise LLMError(
-                "Claude ran out of output tokens before saying anything. "
-                "Raise `max_tokens` or lower `effort`."
+        if reason is None:
+            raise LLMError("Claude's answer was cut off before it was complete.")
+        if not said:
+            # Staying silent would pass for an answer.
+            hint = (
+                " Thinking used the whole output budget: raise `max_tokens` or "
+                "lower `effort`."
+                if reason == "max_tokens"
+                else ""
             )
+            raise LLMError(f"Claude returned no text (stop reason: {reason}).{hint}")
 
     async def extract(self, system: str, prompt: str, schema: type[SchemaT]) -> SchemaT:
         request: dict[str, Any] = {
@@ -126,11 +143,13 @@ class ClaudeLLM(LLM):
             request["output_config"] = config
         try:
             response = await self.client.messages.parse(**request)
-        except anthropic.APIError as error:
+        except anthropic.AnthropicError as error:
             raise _translate(error) from error
         except (pydantic.ValidationError, ValueError) as error:
             # A reply that was cut off or did not match the schema.
             raise LLMError(f"Claude returned unusable structured output: {error}")
+        except NOT_THE_API as error:
+            raise _not_the_api(error) from error
         self.last_usage = _usage(response)
         if response.stop_reason != "end_turn" or response.parsed_output is None:
             raise LLMError(
@@ -161,7 +180,20 @@ def _usage(message: Any) -> dict[str, Any]:
     }
 
 
-def _translate(error: anthropic.APIError) -> LLMError:
+def _not_the_api(error: Exception) -> LLMError:
+    return LLMError(
+        "The server did not answer like the Claude API; check `api_base` "
+        f"({type(error).__name__})."
+    )
+
+
+def _translate(error: anthropic.AnthropicError) -> LLMError:
+    if not isinstance(error, anthropic.APIError):
+        # Credentials that could not be loaded or refreshed at request time.
+        return LLMError(
+            f"Claude credentials stopped working ({error}). Run `ant auth login` "
+            "again or set ANTHROPIC_API_KEY."
+        )
     if isinstance(error, anthropic.AuthenticationError):
         return LLMError(
             "Claude rejected the API key. Check ANTHROPIC_API_KEY or `api_key`."

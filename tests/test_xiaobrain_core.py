@@ -306,6 +306,30 @@ class BrainTests(Base):
         self.assertEqual(llm.requests[0][0], system)
         self.assertEqual(llm.requests[0][1][0], messages[0])
 
+    async def test_usage_is_logged_with_the_reply_it_belongs_to(self):
+        _, store, llm, brain = self.make()
+        original = llm.stream
+
+        async def stream(system, messages):
+            async for piece in original(system, messages):
+                yield piece
+            llm.last_usage = {"output_tokens": len(llm.requests)}
+
+        llm.stream = stream
+        pending = brain.begin("第一个问题")
+        async for _ in pending.pieces():
+            pass
+        # Memory distillation uses the same backend in the meantime.
+        llm.last_usage = {"output_tokens": 999, "served_by": "another-request"}
+        pending.commit()
+        self.assertEqual(store.recent_turns()[-1].meta["usage"], {"output_tokens": 1})
+        # A reply that never completed has no usage of its own.
+        cut = brain.begin("第二个问题")
+        async for _ in cut.pieces():
+            break
+        cut.commit(heard="好的")
+        self.assertEqual(store.recent_turns()[-1].meta["usage"], {})
+
     async def test_partial_answer_is_logged_when_the_model_fails(self):
         _, store, llm, brain = self.make()
 
@@ -649,6 +673,34 @@ class EngineTests(Base):
         await asyncio.gather(answer, return_exceptions=True)
         self.assertTrue(answer.cancelled())
         self.assertLessEqual(len(speaker.said), 1)
+
+    async def test_a_model_that_never_starts_is_given_up_on(self):
+        engine, speaker, llm, store = self.engine(reply_timeout=0.05)
+        llm.delay = 5.0  # a provider that accepted the request and stalls
+        llm.replies = ["太晚了。"]
+        await self.run_engine(engine)
+        speaker.hear("你好吗")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["抱歉，我现在联系不上Claude，请稍后再试。"])
+        self.assertIn("did not start answering", engine.status()["last_error"])
+        self.assertEqual(store.recent_turns()[0].meta["unanswered"], "failed")
+
+    async def test_a_declined_question_is_not_sent_again(self):
+        engine, speaker, llm, store = self.engine()
+        llm.replies = [LLMRefused("declined"), "今天星期五。"]
+        await self.run_engine(engine)
+        speaker.hear("一个会被拒绝的问题")
+        await self.settle(engine, speaker)
+        speaker.hear("今天星期几")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["这个问题我没办法回答。", "今天星期五。"])
+        # The declined question stays in the log, marked, but the next request
+        # goes out without it, so it cannot get the whole conversation declined.
+        turns = store.recent_turns()
+        self.assertEqual(turns[0].meta["unanswered"], "refused")
+        _, messages = llm.requests[1]
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].text.endswith("今天星期几"))
 
     async def test_speaker_connection_is_retried(self):
         engine, speaker, llm, _ = self.engine()

@@ -30,6 +30,11 @@ FINAL_EVENTS = frozenset(
 #: Error codes that mean OpenAI turned the request down for its content, as
 #: opposed to a malformed request or a fault on its own side.
 POLICY_CODES = frozenset({"invalid_prompt", "bio_policy"})
+#: Per-request limits for a spoken reply: seconds to connect, and seconds of
+#: silence allowed between pieces of the stream.
+REPLY_TIMEOUT = openai.Timeout(60.0, connect=10.0)
+#: What the SDK's helpers raise when a 200 response is not the API at all.
+NOT_THE_API = (AssertionError, AttributeError, TypeError, RuntimeError, KeyError)
 
 
 class OpenAILLM(LLM):
@@ -83,7 +88,10 @@ class OpenAILLM(LLM):
         final = None
         spoke = False
         try:
-            async with self.client.responses.stream(**request) as stream:
+            # Someone is waiting in front of a speaker: retry once and give up
+            # on a stalled connection, instead of the SDK's patient defaults.
+            client = self.client.with_options(max_retries=1, timeout=REPLY_TIMEOUT)
+            async with client.responses.stream(**request) as stream:
                 async for event in stream:
                     if event.type == "response.output_text.delta":
                         if event.delta:
@@ -105,9 +113,9 @@ class OpenAILLM(LLM):
         # A response that ran out of output tokens is not an error, the text
         # simply ends there. With no text at all there is nothing to end, and
         # staying silent would pass for an answer.
-        if final.status == "incomplete" and not spoke:
-            reason = _incomplete_reason(final)
-            message = f"OpenAI stopped before saying anything (reason: {reason})."
+        if not spoke:
+            reason = _incomplete_reason(final) or final.status
+            message = f"OpenAI returned no text (reason: {reason})."
             if reason == "max_output_tokens":
                 # Usually a reasoning model that spent the whole budget thinking.
                 message += " Raise `max_tokens` or lower `effort`."
@@ -126,6 +134,11 @@ class OpenAILLM(LLM):
             # A reply that was cut off or did not match the schema.
             raise LLMError(
                 f"OpenAI returned unusable structured output: {_first_problem(error)}"
+            ) from error
+        except NOT_THE_API as error:
+            raise LLMError(
+                "The server did not answer like the OpenAI API; check `api_base` "
+                f"({type(error).__name__})."
             ) from error
         self.last_usage = _usage(response)
         _raise_for_outcome(response)

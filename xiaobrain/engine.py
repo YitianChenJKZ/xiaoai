@@ -201,12 +201,13 @@ class Engine:
         mute: asyncio.Task[None] | None = None
         spoken: list[str] = []
         completed = False
+        failed = ""
         try:
             pending = self.brain.begin(query)
             producer = asyncio.create_task(self._produce(pending, outbox))
             if self.settings.mute_native:
                 mute = asyncio.create_task(self._mute_native())
-            while (text := await outbox.take()) is not None:
+            while (text := await self._next(outbox, first=not spoken)) is not None:
                 if mute:
                     # From here on the voice is ours: stop silencing the speaker.
                     await self._stop(mute)
@@ -226,10 +227,12 @@ class Engine:
             completed = True
             self.answered += 1
         except LLMRefused as error:
+            failed = "refused"
             log.warning("%s", error)
             await self._stop(mute)
             await self._apologise(query, refused=True)
         except LLMError as error:
+            failed = "failed"
             self.last_error = str(error)
             log.error("No answer from the model: %s", error)
             await self._stop(mute)
@@ -241,22 +244,35 @@ class Engine:
             log.exception("Could not answer %r", query)
         finally:
             # Shielded so a second cancellation cannot skip the log entry.
-            await asyncio.shield(
-                self._finish(pending, producer, mute, spoken, completed)
-            )
+            heard = None if completed else "".join(spoken)
+            await asyncio.shield(self._finish(pending, producer, mute, heard, failed))
         if self.settings.continuous:
             try:
                 await self.speaker.wake()
             except Exception as error:
                 log.warning("Could not re-open the microphone: %s", error)
 
+    async def _next(self, outbox: _Outbox, first: bool) -> str | None:
+        """The next text to speak. The first words have a deadline."""
+        if not first:
+            return await outbox.take()
+        limit = self.settings.reply_timeout
+        try:
+            return await asyncio.wait_for(outbox.take(), limit)
+        except TimeoutError:
+            # The built-in answer was already cut off; do not leave the person
+            # in silence while a provider retries or stalls.
+            raise LLMError(
+                f"the model did not start answering within {limit:g} s"
+            ) from None
+
     async def _finish(
         self,
         pending: PendingReply | None,
         producer: asyncio.Task[None] | None,
         mute: asyncio.Task[None] | None,
-        spoken: list[str],
-        completed: bool,
+        heard: str | None,
+        failed: str,
     ) -> None:
         for task in (mute, producer):
             if task and not task.done():
@@ -267,7 +283,7 @@ class Engine:
                     await task
         if pending:
             try:
-                pending.commit(None if completed else "".join(spoken))
+                pending.commit(heard, failed)
             except Exception:
                 log.exception("Could not log the answer")
 

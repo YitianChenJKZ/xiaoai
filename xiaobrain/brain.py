@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from pydantic import BaseModel, Field
 
 from xiaobrain.config import Settings
-from xiaobrain.llm.base import LLM, ChatMessage, LLMError, SystemBlock
+from xiaobrain.llm.base import LLM, ChatMessage, LLMError, LLMRefused, SystemBlock
 from xiaobrain.prompt import (
     build_messages,
     build_system,
@@ -82,7 +82,7 @@ class Brain:
         """Log the question and prepare the model request for it."""
         ts_ms = now_ms() if ts_ms is None else ts_ms
         session_id = self.store.open_session(ts_ms, self.idle_ms)
-        self.store.add_turn(
+        question = self.store.add_turn(
             session_id,
             "user",
             query,
@@ -104,7 +104,8 @@ class Brain:
         )
         turns = self.store.session_turns(session_id, self.settings.history_messages)
         self._answering[session_id] = self._answering.get(session_id, 0) + 1
-        return PendingReply(self, session_id, system, build_messages(turns, self.tz))
+        messages = build_messages(turns, self.tz)
+        return PendingReply(self, session_id, question, system, messages)
 
     def _answered(self, session_id: int) -> None:
         left = self._answering.get(session_id, 0) - 1
@@ -118,11 +119,18 @@ class Brain:
     ) -> AsyncIterator[str]:
         """Answer ``query`` as a stream of pieces, logging whatever was produced."""
         pending = self.begin(query, ts_ms, source)
+        failed = ""
         try:
             async for piece in pending.pieces():
                 yield piece
+        except LLMRefused:
+            failed = "refused"
+            raise
+        except LLMError:
+            failed = "failed"
+            raise
         finally:
-            pending.commit()
+            pending.commit(failed=failed)
 
     async def ask(self, query: str, source: str = "text") -> str:
         return "".join([piece async for piece in self.reply(query, source=source)])
@@ -168,6 +176,8 @@ class Brain:
         known = "\n".join(f"[{m.id}] {m.text}" for m in existing) or "(empty)"
         lines = []
         for turn in turns:
+            if turn.meta.get("unanswered"):
+                continue
             if turn.role == "user":
                 lines.append(f"Person: {render_user(turn.text, turn.ts_ms, self.tz)}")
             else:
@@ -238,15 +248,19 @@ class PendingReply:
         self,
         brain: Brain,
         session_id: int,
+        question_id: int,
         system: list[SystemBlock],
         messages: list[ChatMessage],
     ) -> None:
         self.brain = brain
         self.session_id = session_id
+        self.question_id = question_id
         self.system = system
         self.messages = messages
         self.produced: list[str] = []
         self.finished = False
+        #: Token usage of this reply; empty when the stream never completed.
+        self.usage: dict[str, Any] = {}
         self._committed = False
 
     async def pieces(self) -> AsyncIterator[str]:
@@ -255,19 +269,30 @@ class PendingReply:
         async for piece in speech_chunks(llm.stream(self.system, self.messages)):
             self.produced.append(piece)
             yield piece
+        # Read at once: the backend is shared with memory distillation, whose
+        # next request would overwrite it.
+        self.usage = dict(llm.last_usage)
         self.finished = True
 
-    def commit(self, heard: str | None = None) -> None:
-        """Write the assistant turn once. ``heard`` is what was actually spoken."""
+    def commit(self, heard: str | None = None, failed: str = "") -> None:
+        """Write the assistant turn once.
+
+        ``heard`` is what was actually spoken. ``failed`` says why nothing was
+        ("refused" or "failed"): such a question is kept in the log but left out
+        of later requests, so one declined question cannot make the provider
+        decline everything that follows in the conversation.
+        """
         if self._committed:
             return
         self._committed = True
-        self.brain._answered(self.session_id)
+        brain = self.brain
+        brain._answered(self.session_id)
         produced = "".join(self.produced).strip()
         text = produced if heard is None else heard.strip()
         if not text:
+            if failed:
+                brain.store.mark_turn(self.question_id, unanswered=failed)
             return
-        brain = self.brain
         brain.store.add_turn(
             self.session_id,
             "assistant",
@@ -275,7 +300,7 @@ class PendingReply:
             meta={
                 "interrupted": not self.finished or text != produced,
                 "model": brain.llm.model,
-                "usage": brain.llm.last_usage,
+                "usage": self.usage,
             },
             label=brain.settings.assistant_name,
             tz=brain.tz,

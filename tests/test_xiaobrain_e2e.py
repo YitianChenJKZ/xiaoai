@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import aiohttp
+import aiohttp.web
 import miservice
 
 from fakes.llm import FakeAnthropic, FakeOpenAI
@@ -35,7 +36,7 @@ from xiaobrain import cli
 from xiaobrain.brain import Brain
 from xiaobrain.config import Settings
 from xiaobrain.engine import Engine
-from xiaobrain.llm import get_llm
+from xiaobrain.llm import LLMError, get_llm
 from xiaobrain.speaker.xiaomi import (
     SpeakerError,
     XiaomiSpeaker,
@@ -401,6 +402,70 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         await host.say_to_speaker("再讲个笑话")
         self.assertEqual(len(self.cloud.spoken), said + 1)  # still hearing and speaking
         self.assertIn("micoapi", json.loads(token_file.read_text()))
+
+    async def test_claude_failures_are_spoken_not_silent(self):
+        server = await self.model_server(FakeAnthropic)
+        replies = iter(
+            [
+                # Thinking used the whole output budget: no text at all.
+                {"text": "", "stop_reason": "max_tokens"},
+                {
+                    "status": 401,
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "invalid x-api-key",
+                    },
+                },
+                "现在好了。",
+            ]
+        )
+        server.reply = lambda body, headers: next(replies)
+        self.cloud.native_seconds = 30.0
+        home = Household(
+            self, self.cloud, server, "claude", self.data, continuous=False
+        )
+        await home.start()
+        await home.say_to_speaker("第一个问题")
+        self.assertEqual(
+            self.cloud.spoken[-1], "抱歉，我现在联系不上Claude，请稍后再试。"
+        )
+        self.assertIn("max_tokens", home.engine.last_error)
+        await home.say_to_speaker("第二个问题")
+        self.assertIn("API key", home.engine.last_error)
+        await home.say_to_speaker("第三个问题")
+        self.assertEqual(self.cloud.spoken[-1], "现在好了。")
+        self.assertEqual(len(self.cloud.spoken), 3)
+        self.assertEqual(home.engine.answered, 1)
+        # The two unanswered questions were not sent along with the third.
+        self.assertEqual(len(user_texts(server.requests[-1].body)), 1)
+
+    async def test_a_server_that_is_not_the_api_is_explained(self):
+        async def portal(request):
+            return aiohttp.web.Response(
+                text="<html>Please log in</html>", content_type="text/html"
+            )
+
+        app = aiohttp.web.Application()
+        app.router.add_route("*", "/{tail:.*}", portal)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        for provider in ("claude", "openai"):
+            with self.subTest(provider):
+                settings = Settings(
+                    provider=provider,
+                    api_key="k",
+                    api_base=f"http://127.0.0.1:{port}",
+                    data_dir=str(self.data),
+                )
+                llm = get_llm(settings)
+                self.addAsyncCleanup(llm.close)
+                store = Store(":memory:")
+                with self.assertRaises(LLMError):
+                    await Brain(settings, store, llm).ask("你好")
 
     async def test_two_speakers_need_a_choice(self):
         self.cloud.add_speaker(name="卧室的小爱", hardware="L05C")
