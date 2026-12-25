@@ -49,10 +49,18 @@ somewhere, and a cloud host means it is not a box in your home.
 
 ## 1. Try it on your computer
 
-Requires Python 3.12 or newer and [PDM](https://pdm-project.org/).
+Requires Python 3.12 or newer. With [PDM](https://pdm-project.org/):
 
 ```shell
 pdm install
+```
+
+Or without PDM, in a virtual environment, installing only what xiaobrain needs.
+In that case write `python -m xiaobrain` wherever this guide says
+`pdm run xiaobrain`:
+
+```shell
+python3 -m venv .venv && source .venv/bin/activate && pip install -r deploy/requirements.txt
 ```
 
 Log in to Xiaomi once. This may ask for a verification code sent to your phone

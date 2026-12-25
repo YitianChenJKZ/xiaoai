@@ -4,12 +4,8 @@
 FROM python:3.13-slim
 
 WORKDIR /app
-RUN pip install --no-cache-dir \
-    "miservice==3.0.1" \
-    "aiohttp>=3.14.4" \
-    "pyyaml>=6.0.3" \
-    "anthropic>=2.25.0" \
-    "openai>=3.76.1"
+COPY deploy/requirements.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 COPY xiaobrain/ xiaobrain/
 
 # Memory, logs and the Xiaomi login token live on the mounted volume.

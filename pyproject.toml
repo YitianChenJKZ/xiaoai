@@ -41,6 +41,8 @@ plugins = ["pdm-autoexport"]
 
 [tool.pdm.version]
 source = "scm"
+# For a copy without git history (a downloaded archive).
+fallback_version = "0.0.0"
 
 [tool.pdm.build]
 includes = ["xiaogpt/", "xiaobrain/"]
