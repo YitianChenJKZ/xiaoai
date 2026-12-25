@@ -61,7 +61,7 @@ Any new utterance that is not `ignore` cancels the answer task. `PendingReply.co
 - A session is a run of turns with gaps under `session_idle_minutes`. Only the current session's turns are replayed as messages. Older sessions reach the model through memory.
 - `Brain.maintain()` (started by `Engine.run`) distills each session that has gone quiet: `llm.extract()` returns a `MemoryUpdate` (summary, add, update, remove) that is applied to `memories`, then the session is marked `consolidated` and `memory.md` is rewritten. A session that fails three times is parked until restart or a forced run.
 - `build_system()` orders the system prompt from most to least stable so provider prompt caching works: block 1 is instructions + persona + documents, block 2 is memories + recent session summaries. Per-request data (the time) goes on each user message as a `[YYYY-MM-DD HH:MM Weekday]` tag rendered from the stored timestamp, so replays are byte-identical. Do not put anything volatile into the system blocks.
-- Documents are sent whole on every request. `put_document()` refuses an upload over `document_token_budget` instead of truncating.
+- Documents are sent whole on every request. `documents.document_text()` turns an upload into text (UTF-8 as is, a PDF through `pypdf`); `put_document()` refuses an upload over `document_token_budget` instead of truncating.
 
 ### Model backends (`llm/`)
 

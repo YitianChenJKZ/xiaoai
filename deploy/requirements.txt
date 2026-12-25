@@ -6,3 +6,4 @@ aiohttp>=3.14.4
 pyyaml>=6.0.3
 anthropic>=2.25.0
 openai>=3.76.1
+pypdf>=7.4.2

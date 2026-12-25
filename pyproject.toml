@@ -22,6 +22,7 @@ dependencies = [
     "lingua-language-detector>=2.2.0",
     "anthropic>=2.25.0",
     "openai>=3.76.1",
+    "pypdf>=7.4.2",
 ]
 license = {text = "MIT"}
 dynamic = ["version", "optional-dependencies"]

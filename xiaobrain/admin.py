@@ -26,6 +26,7 @@ from aiohttp.typedefs import Handler, Middleware
 from xiaobrain.admin_page import PAGE
 from xiaobrain.brain import Brain
 from xiaobrain.config import Settings
+from xiaobrain.documents import NOT_TEXT, NotADocument, document_text
 from xiaobrain.llm.base import LLMError
 from xiaobrain.speaker.base import Speaker
 from xiaobrain.store import Document, DocumentTooLarge, Store, Turn, now_ms
@@ -45,10 +46,6 @@ NO_TOKEN = (
 BAD_TOKEN = (
     "The admin API is switched off because admin_token is not text. "
     "Put the token in quotes in the settings file, then restart."
-)
-NOT_TEXT = (
-    "Only UTF-8 text can be uploaded, such as .txt, .md, .csv or .json files. "
-    "Convert PDFs, Word documents and other formats to plain text first."
 )
 
 
@@ -247,16 +244,12 @@ def _limit(request: web.Request) -> int:
 
 
 def _as_text(upload: str | bytes | bytearray) -> str:
-    """An upload as text, or a 415: only UTF-8 is taken."""
+    """An upload as text, or a 415 saying why it cannot be read."""
+    data = upload.encode() if isinstance(upload, str) else bytes(upload)
     try:
-        # ``utf-8-sig`` drops the mark that Windows editors put first.
-        text = upload if isinstance(upload, str) else upload.decode("utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise ApiError(415, NOT_TEXT) from error
-    if "\x00" in text:
-        # Decodes, but text has no NUL bytes: a binary file, or UTF-16.
-        raise ApiError(415, NOT_TEXT)
-    return text
+        return document_text(data)
+    except NotADocument as error:
+        raise ApiError(415, str(error)) from error
 
 
 async def _upload(request: web.Request) -> tuple[str, str]:
@@ -278,7 +271,9 @@ async def _upload(request: web.Request) -> tuple[str, str]:
         raise ApiError(
             400, "Send the document as a `file` field, with an optional `name`."
         )
-    return name, _as_text(upload)
+    # Off the event loop: a large PDF takes a while to read, and the same loop
+    # is listening to the speaker.
+    return name, await asyncio.to_thread(_as_text, upload)
 
 
 # --- what the API returns -------------------------------------------------

@@ -7,8 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fakes.pdf import tiny_pdf
+
 from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
 from xiaobrain.config import Settings
+from xiaobrain.documents import NotADocument, document_text
 from xiaobrain.engine import ROUTE_IGNORE, ROUTE_MODEL, ROUTE_NATIVE, Engine
 from xiaobrain.llm.base import LLM, LLMError, LLMRefused
 from xiaobrain.prompt import build_messages, build_system
@@ -204,6 +207,26 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(speech_seconds("你好世界你好世界一"), 2.0)
         self.assertEqual(estimate_tokens("你好"), 2)
         self.assertEqual(estimate_tokens("abcdefgh"), 2)
+
+
+class DocumentTests(unittest.TestCase):
+    def test_text_and_pdf_uploads(self):
+        self.assertEqual(
+            document_text("\ufeff晚上十点睡觉".encode("utf-8")), "晚上十点睡觉"
+        )
+        self.assertEqual(
+            document_text(tiny_pdf("Bins go out on Tuesday")), "Bins go out on Tuesday"
+        )
+        cases = {
+            "gbk": ("周五吃饺子".encode("gbk"), "Only UTF-8 text and PDF"),
+            "utf-16": ("hello".encode("utf-16"), "Only UTF-8 text and PDF"),
+            "scan": (tiny_pdf(), "no text in it"),
+            "broken": (b"%PDF-1.7\n1 0 obj", "could not be read"),
+        }
+        for label, (data, message) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(NotADocument, message):
+                    document_text(data)
 
 
 class StoreTests(Base):

@@ -15,6 +15,7 @@ from typing import Any
 
 from xiaobrain.brain import Brain
 from xiaobrain.config import Settings
+from xiaobrain.documents import NotADocument, document_text
 from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
 from xiaobrain.prompt import get_timezone
@@ -56,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     doc = commands.add_parser("doc", help="context documents the assistant can use")
     doc_commands = doc.add_subparsers(dest="action", required=True)
-    doc_add = doc_commands.add_parser("add", help="upload a text file")
+    doc_add = doc_commands.add_parser("add", help="upload a text or PDF file")
     doc_add.add_argument("path")
     doc_add.add_argument("--name", help="name to store it under (default: file name)")
     doc_commands.add_parser("list")
@@ -251,12 +252,9 @@ def cmd_doc(settings: Settings, options: argparse.Namespace) -> None:
         if options.action == "add":
             path = Path(options.path)
             try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                raise SystemExit(
-                    f"{path} is not UTF-8 text. Upload plain text such as .txt, "
-                    ".md, .csv or .json."
-                )
+                text = document_text(path.read_bytes())
+            except NotADocument as error:
+                raise SystemExit(f"{path}: {error}")
             doc = store.put_document(
                 options.name or path.name, text, settings.document_token_budget
             )

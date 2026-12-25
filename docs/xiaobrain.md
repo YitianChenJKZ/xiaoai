@@ -98,7 +98,7 @@ place of the speaker, which is handy for trying context and memory.
 ## 2. Give it context and check its memory
 
 ```shell
-pdm run xiaobrain doc add family-notes.md     # plain text: .txt .md .csv .json
+pdm run xiaobrain doc add family-notes.md     # text (.txt .md .csv .json) or a PDF with selectable text
 pdm run xiaobrain doc list
 pdm run xiaobrain memory list                 # what it has learned so far
 pdm run xiaobrain memory add "奶奶对花生过敏"

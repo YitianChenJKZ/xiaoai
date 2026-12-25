@@ -17,6 +17,8 @@ from typing import Any
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 
+from fakes.pdf import tiny_pdf
+
 from xiaobrain.admin import (
     MAX_BODY_BYTES,
     PAGE_POLICY,
@@ -512,7 +514,6 @@ class DocumentTests(AdminCase):
             "utf-16": ("notes.txt", "hello".encode("utf-16")),
             "utf-16 without a mark": ("notes.txt", "hello".encode("utf-16-le")),
             "png": ("photo.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
-            "pdf": ("paper.pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj"),
             "no file name": (None, b"\xff\xfe\xfd"),
             "no file name, utf-16": (None, "hello".encode("utf-16-le")),
         }
@@ -522,8 +523,31 @@ class DocumentTests(AdminCase):
                 status, data = await self.call("POST", "/api/documents", **form)
                 self.assertEqual(status, 415)
                 self.assertIn("Only UTF-8 text", data["error"])
-                self.assertIn(".txt, .md, .csv or .json", data["error"])
+                self.assertIn(".txt, .md, .csv, .json or .pdf", data["error"])
         self.assertEqual(self.store.documents(), [])
+
+    async def test_pdf_upload_stores_its_text(self):
+        form = browser_form(("file", "bins.pdf", tiny_pdf("Bins go out on Tuesday")))
+        status, data = await self.call("POST", "/api/documents", **form)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(
+            [(d.name, d.text) for d in self.store.documents()],
+            [("bins.pdf", "Bins go out on Tuesday")],
+        )
+        problems = {
+            "a scan": (tiny_pdf(), "no text in it"),
+            "a damaged file": (
+                b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj",
+                "could not be read",
+            ),
+        }
+        for label, (content, message) in problems.items():
+            with self.subTest(label):
+                form = browser_form(("file", "paper.pdf", content))
+                status, data = await self.call("POST", "/api/documents", **form)
+                self.assertEqual(status, 415)
+                self.assertIn(message, data["error"])
+        self.assertEqual(len(self.store.documents()), 1)
 
     async def test_bad_uploads_are_400(self):
         requests: dict[str, dict[str, Any]] = {
