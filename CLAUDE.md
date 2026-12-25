@@ -23,6 +23,7 @@ pdm run xiaogpt --help                        # CI smoke test of the entry point
 pdm run python -m unittest discover -s tests -v                        # all tests (unittest, not pytest)
 pdm run python -m unittest discover -s tests -p 'test_xiaobrain_*.py'  # xiaobrain only
 pdm run python -m unittest discover -s tests -k test_proxy -v          # tests matching a name
+XIAOBRAIN_SOAK=1 pdm run python -m unittest discover -s tests -p 'test_xiaobrain_soak.py'  # opt-in: random evenings, a few minutes
 pdm run python -m unittest tests.test_bot.ChatbotTests.test_proxy -v   # one xiaogpt test, from the repo root
 pdm build                                     # sdist + wheel into dist/
 ```
@@ -104,7 +105,7 @@ Two local subclasses work around upstream `miservice==3.0.1` behaviour that woul
 
 ### Tests
 
-`tests/fakes/micloud.py` is an in-process Xiaomi cloud (login with password and passToken, STS, MiNA ubus, signed MiIO actions, the conversation API) reached through `cloud.session()`, which resolves the real hostnames to a local server and refuses any other host. `cloud.distrusted_networks` with an `X-Network` header on a session models a host Xiaomi will not renew a login from. `tests/fakes/llm.py` has `FakeAnthropic` and `FakeOpenAI`, real HTTP servers the official SDKs talk to via `base_url`; a reply can also be the exact events to stream (`events`) or a body that is not the API at all (`raw`). `tests/test_xiaobrain_e2e.py` runs the real gateway, engine, brain, store and SDKs against them; prefer extending it over mocking internals. `XiaomiSpeaker.pace` and `.backoff` are multipliers that exist so tests can shrink the waits.
+`tests/fakes/micloud.py` is an in-process Xiaomi cloud (login with password and passToken, STS, MiNA ubus, signed MiIO actions, the conversation API) reached through `cloud.session()`, which resolves the real hostnames to a local server and refuses any other host. `cloud.distrusted_networks` with an `X-Network` header on a session models a host Xiaomi will not renew a login from. `tests/fakes/llm.py` has `FakeAnthropic` and `FakeOpenAI`, real HTTP servers the official SDKs talk to via `base_url`; a reply can also be the exact events to stream (`events`) or a body that is not the API at all (`raw`). `tests/test_xiaobrain_e2e.py` runs the real gateway, engine, brain, store and SDKs against them; prefer extending it over mocking internals. `tests/test_xiaobrain_soak.py` (skipped unless `XIAOBRAIN_SOAK=1`) drives the same set-up through seeded random evenings and checks what must always hold; run it after changes to the engine, the brain or the gateway. `XiaomiSpeaker.pace` and `.backoff` are multipliers that exist so tests can shrink the waits.
 
 ## xiaogpt architecture
 

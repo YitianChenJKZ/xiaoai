@@ -128,9 +128,11 @@ pdm run xiaobrain memory distill              # save memories from recent talk n
 pdm run xiaobrain log                         # recent conversation
 ```
 
-Uploaded documents are part of every request, up to `document_token_budget`.
-An upload that would exceed the budget is refused with a message rather than
-cut short. A PDF needs selectable text (a scan has none). One that is only
+Uploaded documents are part of every request, up to `document_token_budget`,
+so every question costs as much as the documents are long. Follow-up questions
+within a few minutes are cheaper, because the provider caches the part of the
+request that did not change. An upload that would exceed the budget is refused
+with a message rather than cut short. A PDF needs selectable text (a scan has none). One that is only
 protected against printing or copying is read; one that needs a password to
 open is not. The admin page takes files up to 20 MB.
 
