@@ -10,6 +10,9 @@ are simulated: ``FakeMiCloud`` plays the Xiaomi account with its speaker, and
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import io
 import json
 import os
 import re
@@ -32,7 +35,12 @@ from xiaobrain.brain import Brain
 from xiaobrain.config import Settings
 from xiaobrain.engine import Engine
 from xiaobrain.llm import get_llm
-from xiaobrain.speaker.xiaomi import XiaomiSpeaker, bootstrap_token, export_token
+from xiaobrain.speaker.xiaomi import (
+    SpeakerError,
+    XiaomiSpeaker,
+    bootstrap_token,
+    export_token,
+)
 from xiaobrain.store import Store
 
 MEMORY_UPDATE = {
@@ -467,6 +475,81 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(task, return_exceptions=True)
         self.assertTrue(task.cancelled())
         self.assertTrue((Path(tmp.name) / "mi.token").exists())
+
+
+class LoginCommand(unittest.IsolatedAsyncioTestCase):
+    """The first steps on a personal computer: `login`, `say`, `listen`."""
+
+    async def asyncSetUp(self) -> None:
+        isolate(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cloud = FakeMiCloud()
+        await self.cloud.start()
+        self.addAsyncCleanup(self.cloud.stop)
+
+        def speaker(settings):
+            speaker = XiaomiSpeaker(settings, session=self.cloud.session())
+            speaker.pace = 0.01
+            return speaker
+
+        patcher = patch("xiaobrain.cli.make_speaker", speaker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def settings(self, **options) -> Settings:
+        return Settings(data_dir=self.tmp.name, poll_interval=0.02, **options)
+
+    async def test_login_export_say_and_listen(self):
+        cloud = self.cloud
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await cli.cmd_login(
+                self.settings(account=cloud.username, password=cloud.password),
+                export=True,
+            )
+        printed = out.getvalue()
+        self.assertIn("小爱音箱Pro: hardware=LX06 mi_did=123456789", printed)
+        token_file = Path(self.tmp.name) / "mi.token"
+        self.assertEqual(oct(token_file.stat().st_mode & 0o777), "0o600")
+        exported = printed.strip().splitlines()[-1]
+        self.assertEqual(
+            json.loads(base64.b64decode(exported)), json.loads(token_file.read_text())
+        )
+
+        # From here on the saved token is enough: no account, no password.
+        await cli.cmd_say(self.settings(), "你好，我是 Claude")
+        self.assertEqual(cloud.spoken, ["你好，我是 Claude"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            listening = asyncio.create_task(cli.cmd_listen(self.settings()))
+            for _ in range(500):
+                if "Listening" in out.getvalue() and cloud.events[-1][0] == (
+                    "conversation-poll"
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            cloud.hear("今天星期几", "今天星期五")
+            for _ in range(500):
+                if "今天星期五" in out.getvalue():
+                    break
+                await asyncio.sleep(0.01)
+            listening.cancel()
+            await asyncio.gather(listening, return_exceptions=True)
+        self.assertIn("heard: 今天星期几", out.getvalue())
+        self.assertIn("built-in answer: 今天星期五", out.getvalue())
+        self.assertEqual(cloud.password_logins, 1)
+
+    async def test_wrong_password_is_explained(self):
+        with self.assertRaisesRegex(
+            SpeakerError, "70016.*rejected the account or password"
+        ):
+            await cli.cmd_login(
+                self.settings(account=self.cloud.username, password="wrong"),
+                export=False,
+            )
+        self.assertFalse((Path(self.tmp.name) / "mi.token").exists())
 
 
 class CommandLine(unittest.IsolatedAsyncioTestCase):
