@@ -98,10 +98,15 @@ def open_store(settings: Settings) -> Store:
     )
 
 
-def make_speaker(settings: Settings) -> Any:
+def make_speaker(settings: Settings, interactive: bool = False) -> Any:
+    """The speaker. Only ``interactive`` may ask for a verification code."""
     from xiaobrain.speaker.xiaomi import XiaomiSpeaker
 
-    return XiaomiSpeaker(settings)
+    if not interactive:
+        return XiaomiSpeaker(settings)
+    from miservice.miaccount import otp_input
+
+    return XiaomiSpeaker(settings, otp_callback=otp_input)
 
 
 def _stamp(settings: Settings, ts_ms: int) -> str:
@@ -138,17 +143,30 @@ async def cmd_run(settings: Settings) -> None:
         store.close()
 
 
-async def cmd_login(settings: Settings, export: bool) -> None:
-    from xiaobrain.speaker.xiaomi import TOKEN_ENV, export_token
+def _ask_credentials() -> tuple[str, str]:
+    account = input("Xiaomi account (phone, email or id): ").strip()
+    return account, getpass.getpass("Xiaomi password: ")
 
-    if not Path(settings.token_path).exists():
-        if not settings.account:
-            settings.account = input("Xiaomi account (phone, email or id): ").strip()
-        if not settings.password:
-            settings.password = getpass.getpass("Xiaomi password: ")
-    speaker = make_speaker(settings)
+
+async def cmd_login(settings: Settings, export: bool) -> None:
+    from xiaobrain.speaker.xiaomi import TOKEN_ENV, SpeakerError, export_token
+
+    saved = Path(settings.token_path).exists()
+    configured = bool(settings.account and settings.password)
+    if not saved and not configured:
+        settings.account, settings.password = _ask_credentials()
+    speaker = make_speaker(settings, interactive=True)
     try:
         await speaker.connect()
+        logged_in = await speaker.login()
+        if not logged_in and saved and not configured:
+            # The saved login is no longer accepted. Start over with the
+            # password; the saved device identity is kept.
+            print("The saved Xiaomi login has expired; please log in again.")
+            speaker.use_credentials(*_ask_credentials())
+            logged_in = await speaker.login()
+        if not logged_in:
+            raise SpeakerError(speaker._login_help(Exception("login failed")))
         _print_devices(await speaker.devices())
         print(f"\nLogged in. Token saved to {settings.token_path}")
         if export:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -71,47 +72,139 @@ class LoginRejected(SpeakerError):
     """Xiaomi no longer accepts the service token."""
 
 
+def _write_private(path: str, text: str) -> None:
+    """Replace ``path`` in one step, so a reader never sees a half-written file."""
+    temporary = f"{path}.{os.getpid()}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as f:
+        f.write(text)
+    os.replace(temporary, path)
+
+
 class KeepingTokenStore(MiTokenStore):
     """A token file that keeps the account identity through failed requests.
 
     The upstream client erases the whole token when a request is rejected and
     whenever a login attempt fails, even for a network hiccup. It then logs in as
     a brand-new device, which makes Xiaomi ask for a verification code that an
-    unattended host cannot enter. Here "erase" only drops the service tokens:
-    the device id and passToken stay, so the next attempt renews silently.
+    unattended host cannot enter. Here "erase" drops only what was rejected: the
+    device id and passToken always stay, so the next attempt renews silently.
     """
 
+    #: The service whose token was just rejected. Only that entry is dropped;
+    #: without it every service token goes and the identity is all that is kept.
+    rejected: str | None = None
+
     async def save_token(self, token: dict | None = None) -> None:
-        if token:
-            await super().save_token(token)
-            return
-        saved = await self.load_token()
-        if saved and all(key in saved for key in PASS_TOKEN_KEYS):
-            await super().save_token({key: saved[key] for key in PASS_TOKEN_KEYS})
+        if not token:
+            saved = await self.load_token()
+            if not saved or not all(key in saved for key in PASS_TOKEN_KEYS):
+                return
+            if self.rejected:
+                token = {k: v for k, v in saved.items() if k != self.rejected}
+            else:
+                token = {key: saved[key] for key in PASS_TOKEN_KEYS}
+        text = json.dumps(token, indent=2)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _write_private, self.token_path, text)
 
 
 class MiAccount(miservice.MiAccount):
-    """The upstream account, starting every attempt from the saved identity."""
+    """The upstream account, made safe to leave running without a person.
+
+    It starts every attempt from the saved identity, lets one call at a time
+    touch the token, keeps the other service's token when one login fails, and
+    stops asking Xiaomi once only a person can fix the login.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        #: Why the login now needs a person (wrong password, expired login,
+        #: verification code). Empty while trying again can still help.
+        self.needs_person = ""
+        self._blocked_at: float | None = None
+
+    @asynccontextmanager
+    async def _exclusive(self):
+        """One call at a time; the upstream retry re-enters from the same task."""
+        task = asyncio.current_task()
+        if self._owner is task:
+            yield
+            return
+        async with self._lock:
+            self._owner = task
+            try:
+                yield
+            finally:
+                self._owner = None
+
+    def _token_mtime(self) -> float | None:
+        try:
+            return os.stat(self.token_store.token_path).st_mtime
+        except OSError:
+            return None
+
+    def unblock(self) -> None:
+        """Allow logins again, after new credentials or a new token file."""
+        self.needs_person = ""
+        self._blocked_at = None
 
     async def _remember(self) -> None:
         if self.token is None and self.token_store:
             self.token = await self.token_store.load_token()
 
     async def mi_request(self, sid, url, data, headers, relogin=True):
-        await self._remember()
-        return await super().mi_request(sid, url, data, headers, relogin)
+        async with self._exclusive():
+            await self._remember()
+            self.token_store.rejected = sid
+            try:
+                return await super().mi_request(sid, url, data, headers, relogin)
+            finally:
+                self.token_store.rejected = None
 
     async def login(self, sid):
-        await self._remember()
-        return await super().login(sid)
+        async with self._exclusive():
+            if self.needs_person:
+                if self._token_mtime() == self._blocked_at:
+                    # Asking again would only add a failed login, or another
+                    # verification text message, to the account.
+                    self._login_error = self.needs_person
+                    return False
+                self.unblock()  # someone replaced the token file
+                self.token = None
+            await self._remember()
+            before = dict(self.token) if self.token else None
+            if await super().login(sid):
+                return True
+            if before and all(key in before for key in PASS_TOKEN_KEYS):
+                # Upstream forgot everything. Put back the identity and the
+                # other service's token, which this failure says nothing about.
+                before.pop(sid, None)
+                self.token = before
+                await self.token_store.save_token(before)
+            if self.needs_person:
+                self._blocked_at = self._token_mtime()
+            return False
 
     async def _serviceLogin(self, uri, data=None):
         if uri == "serviceLoginAuth2" and not (self.username and self.password):
             # The saved login is no longer accepted and there is no password to
             # fall back on. Posting an empty one would only count as a failed
             # login against the account.
-            raise Exception("the saved Xiaomi login has expired")
-        return await super()._serviceLogin(uri, data)
+            self.needs_person = "the saved Xiaomi login has expired"
+            raise Exception(self.needs_person)
+        response = await super()._serviceLogin(uri, data)
+        if uri == "serviceLoginAuth2":
+            code = response.get("code")
+            if code != 0:
+                self.needs_person = (
+                    f"Xiaomi rejected the account or password (code {code})"
+                )
+            elif response.get("notificationUrl") and not self.otp_callback:
+                self.needs_person = "Xiaomi wants a verification code"
+        return response
 
     def request(self, url, method="GET", **kwargs):
         request = super().request(url, method, **kwargs)
@@ -143,16 +236,23 @@ class MiAccount(miservice.MiAccount):
 
 
 def bootstrap_token(token_path: str | Path, encoded: str | None) -> bool:
-    """Create the token file from ``XIAOBRAIN_MI_TOKEN`` when it does not exist.
+    """Write the token file from the ``XIAOBRAIN_MI_TOKEN`` secret.
 
     A cloud host has no terminal for a verification code, so the login is done
-    once on a personal computer and carried over as one secret.
+    once on a personal computer and carried over as one secret. The secret is
+    applied when there is no token file yet and again whenever the secret itself
+    changes, which is how an expired login is replaced.
     """
     path = Path(token_path)
-    if path.exists() or not encoded:
+    if not encoded:
+        return False
+    marker = path.with_name(path.name + ".secret")
+    digest = hashlib.sha256(encoded.strip().encode()).hexdigest()
+    applied = marker.read_text().strip() if marker.exists() else ""
+    if path.exists() and applied == digest:
         return False
     try:
-        token = json.loads(base64.b64decode(encoded, validate=True))
+        token = json.loads(base64.b64decode(encoded.strip(), validate=True))
     except (binascii.Error, ValueError) as error:
         raise SpeakerError(
             f"{TOKEN_ENV} is not valid; create it again with `xiaobrain login --export`"
@@ -160,8 +260,8 @@ def bootstrap_token(token_path: str | Path, encoded: str | None) -> bool:
     if not isinstance(token, dict) or not all(k in token for k in PASS_TOKEN_KEYS):
         raise SpeakerError(f"{TOKEN_ENV} does not contain a Xiaomi login token")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(token, indent=2))
-    path.chmod(0o600)
+    _write_private(str(path), json.dumps(token, indent=2))
+    marker.write_text(digest)
     return True
 
 
@@ -192,7 +292,10 @@ class XiaomiSpeaker(Speaker):
         #: Time of the newest conversation record seen; ``None`` until the first poll.
         self._last_ts: int | None = None
         self._failures = 0
-        self._login_failures = 0
+        #: When the last poll succeeded (monotonic), and how long a gap makes
+        #: what was said in between too old to answer.
+        self._last_ok = 0.0
+        self.stale_after = 30.0
         #: Base of the exponential wait between failed polls, in seconds.
         self.backoff = 2.0
         #: Scales the waits while the speaker talks; tests set it near zero.
@@ -213,16 +316,32 @@ class XiaomiSpeaker(Speaker):
             # login, which only adds a failed attempt to the account.
             raise SpeakerError(self._login_help(Exception("no login")))
         Path(settings.token_path).parent.mkdir(parents=True, exist_ok=True)
-        options = {"otp_callback": self._otp_callback} if self._otp_callback else {}
         self.account = MiAccount(
             self.session,
             settings.account,
             settings.password,
             KeepingTokenStore(settings.token_path),
-            **options,
+            # Passed even when None: the upstream default would prompt on the
+            # terminal, and before prompting it has Xiaomi text a code. Only
+            # `xiaobrain login` may do that.
+            otp_callback=self._otp_callback,
         )
         self.mina = MiNAService(self.account)
         self.miio = MiIOService(self.account)
+
+    async def login(self) -> bool:
+        """Prove the login now, with fresh tokens for both Xiaomi services."""
+        self.account.unblock()
+        for service in ("micoapi", "xiaomiio"):
+            if not await self.account.login(service):
+                return False
+        return True
+
+    def use_credentials(self, account: str, password: str) -> None:
+        """Take a newly entered account and password for the next login."""
+        self.settings.account = self.account.username = account
+        self.settings.password = self.account.password = password
+        self.account.unblock()
 
     async def start(self) -> None:
         await self.connect()
@@ -250,25 +369,29 @@ class XiaomiSpeaker(Speaker):
 
     def _login_help(self, error: Exception) -> str:
         """Why the login failed and what to do, for a terminal or a status page."""
-        reason = getattr(self.account, "_login_error", None) or str(error)
         if not self._can_log_in():
             return (
                 "No Xiaomi login yet. Run `xiaobrain login` on a computer with a "
                 f"terminal. For an unattended host, set {TOKEN_ENV} to the output "
                 "of `xiaobrain login --export`."
             )
+        account = self.account
+        needs_person = account.needs_person if account else ""
+        reason = needs_person or getattr(account, "_login_error", None) or str(error)
+        if not needs_person:
+            # Xiaomi was not reached or did not answer; the login may be fine.
+            return f"Could not reach Xiaomi to log in: {reason or 'no answer'}."
         hint = ""
         if "70016" in reason:
             hint = (
-                " Code 70016 means Xiaomi rejected the account or password, or "
-                "wants to verify this network first; check the password and try "
-                "from your home network."
+                " Code 70016 means the account or password is wrong, or Xiaomi "
+                "wants to verify this network first; try from your home network."
             )
         return (
-            f"Xiaomi login failed: {reason}.{hint} Once `xiaobrain login` works on "
-            "a computer with a terminal, an unattended host gets the login from "
-            f"{TOKEN_ENV} (the output of `xiaobrain login --export`) or from the "
-            f"token file copied to {self.settings.token_path}."
+            f"Xiaomi login failed: {reason}.{hint} Run `xiaobrain login` on a "
+            "computer with a terminal. An unattended host then gets the login "
+            f"from {TOKEN_ENV} (the output of `xiaobrain login --export`) or from "
+            f"the token file copied to {self.settings.token_path}."
         )
 
     def _pick(self, devices: list[dict[str, Any]]) -> dict[str, Any]:
@@ -310,6 +433,11 @@ class XiaomiSpeaker(Speaker):
             except Exception as error:
                 await self._recover(error)
                 continue
+            if self._last_ok and started - self._last_ok > self.stale_after:
+                # Back after being deaf for a while: answering what was said
+                # in the meantime would come out of nowhere, so start afresh.
+                self._last_ts = None
+            self._last_ok = started
             self._failures = 0
             self.last_error = ""
             self.last_poll_ms = int(time.time() * 1000)
@@ -335,12 +463,11 @@ class XiaomiSpeaker(Speaker):
                 Utterance(query, record["time"], _native_answer(record), record)
             )
 
-    async def _cookies(self) -> dict[str, str]:
+    def _cookies(self) -> dict[str, str]:
         token = self.account.token
         if not token or "micoapi" not in token:
-            if not await self.account.login("micoapi"):
-                raise SpeakerError(self._login_help(Exception("no valid token")))
-            token = self.account.token
+            # The renewal belongs to `_recover`, in one place.
+            raise LoginRejected("there is no valid Xiaomi service token")
         return {
             "deviceId": self.device_id,
             "serviceToken": token["micoapi"][1],
@@ -351,20 +478,27 @@ class XiaomiSpeaker(Speaker):
         url = CONVERSATION_URL.format(
             hardware=self.hardware, timestamp=int(time.time() * 1000)
         )
-        async with self.session.get(
-            url, cookies=await self._cookies(), timeout=ClientTimeout(total=15)
-        ) as response:
-            if response.status in (401, 403):
-                raise LoginRejected(f"conversation API answered HTTP {response.status}")
-            if response.status != 200:
-                raise SpeakerError(f"conversation API answered HTTP {response.status}")
-            try:
-                payload = await response.json(content_type=None)
-            except ValueError as error:
-                # What an expired service token usually looks like.
-                raise LoginRejected(
-                    "conversation API did not answer with JSON"
-                ) from error
+        try:
+            async with self.session.get(
+                url, cookies=self._cookies(), timeout=ClientTimeout(total=15)
+            ) as response:
+                if response.status in (401, 403):
+                    raise LoginRejected(
+                        f"conversation API answered HTTP {response.status}"
+                    )
+                if response.status != 200:
+                    raise SpeakerError(
+                        f"conversation API answered HTTP {response.status}"
+                    )
+                try:
+                    payload = await response.json(content_type=None)
+                except ValueError as error:
+                    # What an expired service token usually looks like.
+                    raise LoginRejected(
+                        "conversation API did not answer with JSON"
+                    ) from error
+        except TimeoutError as error:
+            raise SpeakerError("conversation API did not answer in 15 s") from error
         if not isinstance(payload, dict) or payload.get("code") != 0:
             raise SpeakerError(f"conversation API refused the request: {payload}")
         data = payload.get("data")
@@ -375,8 +509,10 @@ class XiaomiSpeaker(Speaker):
     async def _recover(self, error: Exception) -> None:
         """Renew the login when it was rejected, and back off when failures repeat."""
         self._failures += 1
-        self.last_error = str(error)
-        log.warning("Listening failed (%d in a row): %s", self._failures, error)
+        self.last_error = str(error) or type(error).__name__
+        log.warning(
+            "Listening failed (%d in a row): %s", self._failures, self.last_error
+        )
         rejected = isinstance(error, LoginRejected)
         if rejected or self._failures >= 2:
             # The conversation API can reject a service token the speaker API
@@ -386,19 +522,18 @@ class XiaomiSpeaker(Speaker):
                 renewed = await self.account.login("micoapi")
             except Exception as login_error:  # never let the listener die
                 log.warning("Renewing the Xiaomi login failed: %s", login_error)
-            if renewed:
-                self._login_failures = 0
-            else:
-                self._login_failures += 1
-                self.last_error = self._login_help(error)
-                log.error(self.last_error)
-                # A login that keeps failing needs a person. Keep trying, but
-                # rarely, so the account is not flooded with failed logins.
-                wait = self.backoff**4 * 2 ** min(self._login_failures, 6)
-                await asyncio.sleep(min(self.backoff**4 * 60, wait))
+            if renewed and rejected and self._failures == 1:
+                return  # try again right away with the renewed token
+            if not renewed and self.account.needs_person:
+                # Only a person can fix this (new token or password). The
+                # account refuses further attempts without asking Xiaomi, so
+                # wait calmly and say what to do.
+                help_text = self._login_help(error)
+                if help_text != self.last_error:
+                    log.error(help_text)
+                self.last_error = help_text
+                await asyncio.sleep(min(60.0, self.backoff**6))
                 return
-        if rejected and self._failures == 1:
-            return  # try again right away with the renewed token
         await asyncio.sleep(min(60.0, self.backoff ** min(self._failures, 6)))
 
     # --- speaking -------------------------------------------------------
@@ -418,7 +553,16 @@ class XiaomiSpeaker(Speaker):
                 "`mi_did` is needed for this speaker; set it in the settings."
             )
         siid, aiid = (int(part) for part in action.split("-"))
-        await self.miio.miot_action(self.did, (siid, aiid), args)
+        code = await self.miio.miot_action(self.did, (siid, aiid), args)
+        if code != 0:
+            unknown = (
+                ""
+                if self.hardware in MIOT_ACTIONS
+                else f" Model {self.hardware} may use other action ids."
+            )
+            raise SpeakerError(
+                f"The speaker refused action {action} (code {code}).{unknown}"
+            )
 
     async def say(self, text: str) -> None:
         text = for_speech(text)
