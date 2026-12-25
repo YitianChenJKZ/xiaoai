@@ -41,6 +41,8 @@ _BETWEEN_NUMBERS = (
     (re.compile(r"(?<=\d)[ \t]{0,3}<[ \t]{0,3}(?=\d)"), "小于", " is less than "),
 )
 _URL_TAIL = "=&%/#-_."
+#: Marks after which a line break needs no pause of its own.
+_PAUSES = "，。？！；：、,.!?;:…"
 
 
 def _in_url(buffer: str, index: int) -> bool:
@@ -63,8 +65,12 @@ def _ends_sentence(buffer: str, index: int) -> bool:
         return True
     following = buffer[index + 1] if index + 1 < len(buffer) else ""
     if char == ".":
-        # A full stop followed by a space ends a sentence; "3.14" does not.
-        return following.isspace()
+        # A full stop followed by a space ends a sentence; "3.14" does not,
+        # and neither does the "1." that numbers a list item.
+        if not following.isspace():
+            return False
+        line = buffer[buffer.rfind("\n", 0, index) + 1 : index]
+        return not line.strip().isdigit()
     if char in _ASCII_STOPS:
         if following and (following.isascii() and following.isalnum()):
             return False  # "a?b=1": a query string, not a question
@@ -130,8 +136,16 @@ def for_speech(text: str) -> str:
     text = _STRIKE.sub(r"\1", text)
     text = _CODE.sub(r"\1", text)
     # Line by line rather than one pattern over the whole text, which would
-    # take quadratic time on a long run of spaces.
-    text = "，".join(filter(None, map(_spoken_line, text.splitlines())))
+    # take quadratic time on a long run of spaces. A line break is a pause,
+    # unless the line already ends in one.
+    spoken = ""
+    for line in filter(None, map(_spoken_line, text.splitlines())):
+        if spoken and spoken[-1] not in _PAUSES:
+            spoken += "，"
+        elif spoken and not chinese:
+            spoken += " "
+        spoken += line
+    text = spoken
     text = re.sub(r"[ ]?，[ ]?", "，", text) if chinese else text.replace("，", ", ")
     return re.sub(r"(，){2,}", "，", text).strip("，, ")
 

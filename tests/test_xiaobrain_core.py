@@ -410,6 +410,15 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
                 ["see http://a.b/c?d=1 for more. Done!"],
             ),
             "a real question": (["Really?", " Yes."], ["Really?", " Yes."]),
+            # The number of a list item stays with its item.
+            "numbered list": (
+                ["步骤如下：\n1. 先", "烧水\n2. 再下面\n", "3. 最后调味"],
+                ["步骤如下：\n", "1. 先烧水\n2. 再下面\n", "3. 最后调味"],
+            ),
+            "a number ending a sentence": (
+                ["The answer is 5. ", "Then we go."],
+                ["The answer is 5.", " Then we go."],
+            ),
             "ascii marks in chinese": (
                 ["真的吗?我", "不知道!好吧"],
                 ["真的吗?", "我不知道!", "好吧"],
@@ -468,6 +477,9 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             "第一段\n\n---\n\n第二段": "第一段，第二段",
             "温度是 -5 ~ 3 度": "温度是 -5到3 度",
             "Line one\nLine two": "Line one, Line two",
+            # A line break is a pause, unless the line already ends in one.
+            "步骤如下：\n1. 先烧水。\n2. 再下面\n3. 最后调味": "步骤如下：先烧水。再下面，最后调味",
+            "First point.\nSecond point": "First point. Second point",
             "https://only.a/link": "",
         }
         for written, heard in spoken.items():
