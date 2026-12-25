@@ -60,6 +60,7 @@ class FakeSpeaker(Speaker):
         self.events: list[tuple[str, str]] = []
         self.say_seconds = 0.0
         self.fail_start = 0
+        self.saying = ""
 
     def hear(self, text: str) -> None:
         self.queue.put_nowait(Utterance(text, now_ms(), "小爱的回答"))
@@ -79,10 +80,18 @@ class FakeSpeaker(Speaker):
 
     async def say(self, text: str) -> None:
         self.events.append(("say", text))
-        await asyncio.sleep(self.say_seconds)
+        self.saying = text
+        try:
+            await asyncio.sleep(self.say_seconds)
+        finally:
+            self.saying = ""
 
     async def interrupt(self) -> None:
         self.events.append(("interrupt", ""))
+        if self.saying:
+            # A pause cuts off whatever is playing, our own voice included.
+            self.events.append(("cut", self.saying))
+            self.saying = ""
 
     async def wake(self) -> None:
         self.events.append(("wake", ""))
@@ -197,6 +206,9 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(pieces), long_clause)
         self.assertTrue(pieces[0].endswith("，"))
         self.assertEqual(await self.chunks(["  ", "\n"]), [])
+        # A long clause is not cut inside a number.
+        number = "x" * 58 + " 1,000 and more"
+        self.assertEqual(await self.chunks([number]), [number])
 
     def test_cleaning_and_estimates(self):
         self.assertEqual(
@@ -204,6 +216,20 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             "你好，看 这里，第一，第二 code",
         )
         self.assertEqual(for_speech("see https://example.com now"), "see now")
+        spoken = {
+            # Symbols between numbers are read out, never dropped.
+            "水开后再煮8~10分钟": "水开后再煮8到10分钟",
+            "成人每次吃1~2片": "成人每次吃1到2片",
+            "3*4等于12": "3乘以4等于12",
+            "It takes 8~10 minutes, *really*.": "It takes 8 to 10 minutes, really.",
+            # Text after a link survives, and so do names with marks in them.
+            "官网是https://www.mi.com，上面有说明书。": "官网是，上面有说明书。",
+            "C# 和 snake_case 都保留": "C# 和 snake_case 都保留",
+            "# 标题\n> 引用\n1. 第一步\n2. 第二步": "标题，引用，第一步，第二步",
+        }
+        for written, heard in spoken.items():
+            with self.subTest(written):
+                self.assertEqual(for_speech(written), heard)
         self.assertAlmostEqual(speech_seconds("你好世界你好世界一"), 2.0)
         self.assertEqual(estimate_tokens("你好"), 2)
         self.assertEqual(estimate_tokens("abcdefgh"), 2)
@@ -355,6 +381,43 @@ class BrainTests(Base):
         store.remove_memory(2)
         self.assertNotIn("花生", (settings.data_path / "memory.md").read_text())
 
+    async def test_talking_during_distillation_keeps_the_session_open(self):
+        _, store, llm, brain = self.make()
+        await brain.ask("我们聊聊周末")
+        original = llm.extract
+
+        async def extract_while_they_keep_talking(system, prompt, schema):
+            await brain.ask("记住，外婆对花生过敏")
+            return await original(system, prompt, schema)
+
+        llm.extract = extract_while_they_keep_talking
+        llm.update = MemoryUpdate(
+            summary="聊了周末", add=["周末有安排"], update=[], remove=[]
+        )
+        self.assertEqual(await brain.consolidate_due(force=True), 0)
+        # Nothing was saved from the stale snapshot and the session is still open.
+        self.assertEqual(store.memories(), [])
+        self.assertFalse(store.get_session(1).consolidated)
+        self.assertEqual(len(store.session_turns(1)), 4)
+        llm.extract = original
+        self.assertEqual(await brain.consolidate_due(force=True), 1)
+        self.assertIn("外婆对花生过敏", llm.extractions[-1][1])
+
+    async def test_memory_can_be_switched_off(self):
+        _, store, llm, brain = self.make(memory_enabled=False)
+        store.add_memory("主人叫一天", "manual")
+        await brain.ask("记住我周五看牙医")
+        system, _ = llm.requests[0]
+        self.assertEqual(len(system), 1)
+        self.assertIn("do not keep anything between conversations", system[0].text)
+        self.assertNotIn("主人叫一天", system[0].text)
+        self.assertNotIn("saved automatically", system[0].text)
+        # Nothing is distilled or marked done, so enabling memory later still
+        # finds the conversation.
+        self.assertEqual(await brain.consolidate_due(force=True), 0)
+        self.assertEqual(llm.extractions, [])
+        self.assertFalse(store.get_session(1).consolidated)
+
     async def test_failed_consolidation_is_retried_then_parked(self):
         _, store, llm, brain = self.make()
         await brain.ask("hello")
@@ -395,28 +458,34 @@ class EngineTests(Base):
 
     def test_routing(self):
         engine, _, _, _ = self.engine()
-        cases = {
-            "小爱同学": ROUTE_IGNORE,
-            "": ROUTE_IGNORE,
-            "打开客厅的灯": ROUTE_NATIVE,
-            "播放周杰伦的歌": ROUTE_NATIVE,
-            "今天天气怎么样": ROUTE_NATIVE,
-            "帮我定一个七点的闹钟": ROUTE_NATIVE,
-            "turn off the lights": ROUTE_NATIVE,
-            "给我讲个笑话": ROUTE_MODEL,
-            "请问量子计算是什么": ROUTE_MODEL,
-            "what is the capital of France": ROUTE_MODEL,
-        }
-        for text, expected in cases.items():
+        native = """来首歌 放点音乐 换一首 大声点 静音 关灯 开灯 把客厅的灯打开 空调调到26度
+            明天早上七点叫我起床 今天多少度 明天会下雪吗 打开客厅的灯 播放周杰伦的歌
+            今天天气怎么样 帮我定一个七点的闹钟 音量调到五十 请打开空调 暂停 下一首 我想听相声
+            十分钟后提醒我关火 明天要带伞吗 空调关了 把电视关掉 放首歌 北京天气 我想听周杰伦""".split()
+        native += ["turn off the lights", "play some jazz", "set an alarm for 7"]
+        native += ["what's the weather like", "turn the living room light on"]
+        model = """给我讲个笑话 请问量子计算是什么 为什么会下雨 继续 天气预报是怎么做出来的
+            帮我想个周末计划 人为什么要定时吃饭 帮我写一首关于灯的诗 你觉得开灯睡觉好吗
+            空调的工作原理是什么 讲讲电视的历史 请问今天是几号 我想听听你的看法""".split()
+        model += ["what is the capital of France", "how does a timer chip work?"]
+        for text in native:
             with self.subTest(text=text):
-                self.assertEqual(engine.route(text)[0], expected)
+                self.assertEqual(engine.route(text)[0], ROUTE_NATIVE)
+        for text in model:
+            with self.subTest(text=text):
+                self.assertEqual(engine.route(text)[0], ROUTE_MODEL)
+        for text in ("小爱同学", "", "。"):
+            self.assertEqual(engine.route(text)[0], ROUTE_IGNORE)
         self.assertEqual(engine.route("小爱同学，你觉得呢"), (ROUTE_MODEL, "你觉得呢"))
+
         keyword, _, _, _ = self.engine(mode="keyword", keywords=["请问", "请"])
         self.assertEqual(
             keyword.route("请问一加一等于几"), (ROUTE_MODEL, "一加一等于几")
         )
         self.assertEqual(keyword.route("给我讲个笑话")[0], ROUTE_NATIVE)
         self.assertEqual(keyword.route("请")[0], ROUTE_IGNORE)
+        # A device command stays one even after a polite keyword.
+        self.assertEqual(keyword.route("请打开空调")[0], ROUTE_NATIVE)
 
     async def test_answer_is_spoken_logged_and_followed_by_wake(self):
         engine, speaker, llm, store = self.engine()
@@ -508,6 +577,78 @@ class EngineTests(Base):
             ],
         )
         self.assertEqual(engine.status()["last_error"], "no network")
+
+    async def test_apology_is_not_cut_off_by_our_own_muting(self):
+        engine, speaker, llm, _ = self.engine()
+        speaker.say_seconds = 0.7  # longer than the pause between mute attempts
+        llm.replies = [LLMError("bad key")]
+        await self.run_engine(engine)
+        speaker.hear("你好吗")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["抱歉，我现在联系不上Claude，请稍后再试。"])
+        self.assertNotIn("cut", [kind for kind, _ in speaker.events])
+
+    async def test_silence_from_the_model_is_a_failure(self):
+        engine, speaker, llm, store = self.engine()
+        llm.replies = ["", "   \n"]
+        await self.run_engine(engine)
+        speaker.hear("你好吗")
+        await self.settle(engine, speaker)
+        speaker.hear("在吗")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["抱歉，我现在联系不上Claude，请稍后再试。"] * 2)
+        self.assertEqual(engine.status()["answered"], 0)
+        self.assertIn("no text", engine.status()["last_error"])
+        self.assertEqual([t.role for t in store.recent_turns()], ["user", "user"])
+
+    async def test_failures_before_and_while_speaking_are_recorded(self):
+        engine, speaker, llm, store = self.engine(continuous=False)
+        await self.run_engine(engine)
+
+        # The speaker refuses to talk: nothing was heard, so nothing is logged
+        # as said, and the loop goes on.
+        async def refuse(text):
+            raise RuntimeError("speaker offline")
+
+        speaker.say = refuse
+        speaker.hear("你好吗")
+        await self.settle(engine, speaker)
+        self.assertEqual(engine.status()["last_error"], "speaker offline")
+        self.assertEqual([t.role for t in store.recent_turns()], ["user"])
+
+        # The log folder disappears while running: the conversation continues.
+        del speaker.say
+        import shutil
+
+        shutil.rmtree(store.transcript_dir)
+        llm.replies = ["还在。"]
+        speaker.hear("还在吗")
+        await self.settle(engine, speaker)
+        self.assertEqual(speaker.said, ["还在。"])
+        self.assertTrue(list(store.transcript_dir.glob("*.md")))
+
+    async def test_talk_over_while_handing_over_from_muting_is_not_lost(self):
+        engine, speaker, llm, store = self.engine(continuous=False)
+        release = asyncio.Event()
+        interrupting = asyncio.Event()
+
+        async def slow_interrupt():
+            interrupting.set()
+            await release.wait()
+
+        speaker.interrupt = slow_interrupt
+        speaker.say_seconds = 0.05
+        llm.replies = ["这是很长的回答。" * 50]
+        await self.run_engine(engine)
+        speaker.hear("讲个故事")
+        await interrupting.wait()
+        await asyncio.sleep(0.02)  # the first words are ready, muting is stopping
+        answer = engine._answer
+        answer.cancel()  # what a second utterance does
+        release.set()
+        await asyncio.gather(answer, return_exceptions=True)
+        self.assertTrue(answer.cancelled())
+        self.assertLessEqual(len(speaker.said), 1)
 
     async def test_speaker_connection_is_retried(self):
         engine, speaker, llm, _ = self.engine()

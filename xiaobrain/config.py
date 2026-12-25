@@ -24,16 +24,40 @@ DEFAULT_NAMES = {"claude": "Claude", "openai": "ChatGPT"}
 
 # Things the speaker's own assistant does better than an LLM that cannot touch
 # the home: device control, media transport, volume, alarms, timers, weather.
+_APPLIANCE = "灯|空调|电视|风扇|窗帘|加湿器|净化器|扫地机|热水器|插座|暖气|地暖|音箱"
+_WHEN = "今天|明天|后天|大后天|现在|今晚|明早|这周|本周|下周|周末|外面"
 DEFAULT_NATIVE_PATTERNS = (
-    r"^(请|帮我|麻烦)?(打开|关闭|关掉|关上|开启|启动|调高|调低|调到|调亮|调暗|设置|设定)",
+    # Devices: a control verb at the start, after 把, or right next to an appliance.
+    r"^(请|帮我|麻烦|给我)?(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
+    r"把.+(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗)",
+    rf"^(请|帮我)?(开|关)({_APPLIANCE})",
+    rf"({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|调到|调高|调低|调成|度$)",
+    r"(调高|调低|调亮|调暗|亮一点|暗一点)",
+    # Volume.
     r"(音量|声音).{0,4}(大|小|高|低|调|百分)",
-    r"^(请|帮我)?(播放|暂停|继续播放|停止播放|下一首|上一首|切歌|单曲循环|来一首|放一首|放首|我想听|我要听)",
-    r"^(暂停|停止|停|别说了|闭嘴|安静|继续)$",
-    r"(闹钟|定时|倒计时|计时器|提醒我)",
-    r"(天气|气温|下雨|空气质量)",
-    r"^(turn|switch) (on|off)\b",
-    r"^(play|pause|stop|resume|next|previous)\b",
-    r"\b(volume|alarm|timer|weather)\b",
+    r"^(大声|小声|大点声|小点声|声音大|声音小|静音|取消静音)",
+    # Music and other media.
+    r"^(请|帮我|给我)?(播放|放一?(首|点|个|下|些|段)|来一?(首|点|个|段)|唱一?(首|个))",
+    r"^(请|帮我|给我)?(放|听)(歌|音乐|广播|电台|相声|评书|儿歌|白噪音)",
+    r"^(我想听|我要听)(?!听|你|他|她|大家|一下)",
+    r"^(暂停|继续播放|停止播放|下一首|上一首|下一曲|上一曲|换一首|切歌|单曲循环|随机播放|停止|停|别说了|别放了|闭嘴|安静)(吧|了|一下)?$",
+    # Alarms, timers and reminders.
+    r"(闹钟|倒计时|计时器|定时器|定个时|定时关|定时开|提醒我|叫我起床|叫醒我)",
+    r"(点|分|分钟后?|小时后?)(叫我|喊我|提醒)",
+    # Weather, asked as a forecast rather than as a question about how it works.
+    r"(天气|空气质量)(怎么样|如何|好不好|好吗|怎样)",
+    r"天气(预报)?$",
+    rf"({_WHEN}).{{0,8}}(天气|气温|温度|多少度|几度|冷不冷|热不热|下雨|下雪|带伞|刮风|雾霾)",
+    r"(会不会|会|要)(下雨|下雪)吗",
+    # English.
+    r"^(please )?(turn|switch) (on|off|up|down)\b",
+    r"\bturn (the|my) .+ (on|off|up|down)\b",
+    r"^(please )?(play|pause|stop|resume|skip|next|previous|mute|unmute)\b",
+    r"\bvolume (up|down|to)\b",
+    r"^(please )?(set|start|cancel|snooze) .*\b(alarm|timer|reminder)\b",
+    r"^(please )?remind me\b",
+    r"^(what's|what is|how's|how is) the weather\b",
+    r"\bweather (like|today|tomorrow|tonight|this|for|in)\b",
 )
 
 # Mapped from a short environment variable name to a field, in addition to the

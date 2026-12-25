@@ -90,17 +90,18 @@ class Engine:
             return ROUTE_IGNORE, ""
         if query.startswith(settings.wake_word):
             query = query[len(settings.wake_word) :].lstrip("，,。 ")
-        lowered = query.lower()
-        for keyword in sorted(settings.keywords, key=len, reverse=True):
-            if lowered.startswith(keyword.lower()):
-                rest = query[len(keyword) :].lstrip("，,：: ")
-                if settings.mode == "keyword":
-                    return (ROUTE_MODEL, rest) if rest else (ROUTE_IGNORE, "")
-                break
-        else:
-            if settings.mode == "keyword":
+        if settings.mode == "keyword":
+            lowered = query.lower()
+            for keyword in sorted(settings.keywords, key=len, reverse=True):
+                if lowered.startswith(keyword.lower()):
+                    query = query[len(keyword) :].lstrip("，,：: ")
+                    break
+            else:
                 return ROUTE_NATIVE, query
+            if not query:
+                return ROUTE_IGNORE, ""
         if any(pattern.search(query) for pattern in self._native):
+            # A device command stays one even after a polite keyword.
             return ROUTE_NATIVE, query
         return ROUTE_MODEL, query
 
@@ -166,59 +167,109 @@ class Engine:
         async with self._handling:
             answer = self._answer
         if answer:
-            with suppress(asyncio.CancelledError):
-                await answer
+            await self._settled(answer)
 
-    @staticmethod
-    async def _stop(task: asyncio.Task[Any] | None) -> None:
+    @classmethod
+    async def _stop(cls, task: asyncio.Task[Any] | None) -> None:
         if task and not task.done():
             task.cancel()
         if task:
-            with suppress(asyncio.CancelledError, Exception):
-                await task
+            await cls._settled(task)
+
+    @staticmethod
+    async def _settled(task: asyncio.Task[Any]) -> None:
+        """Wait for ``task`` to end, whatever its outcome.
+
+        A cancellation of the caller itself is passed on: only the task's own
+        cancellation is expected here, and swallowing the caller's would lose a
+        talk-over or a shutdown that arrives during the wait.
+        """
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
+            pass
 
     # --- answering ------------------------------------------------------
     async def _respond(self, query: str) -> None:
-        pending = self.brain.begin(query)
         outbox = _Outbox()
-        producer = asyncio.create_task(self._produce(pending, outbox))
-        mute = (
-            asyncio.create_task(self._mute_native())
-            if self.settings.mute_native
-            else None
-        )
+        pending: PendingReply | None = None
+        producer: asyncio.Task[None] | None = None
+        mute: asyncio.Task[None] | None = None
         spoken: list[str] = []
         completed = False
         try:
+            pending = self.brain.begin(query)
+            producer = asyncio.create_task(self._produce(pending, outbox))
+            if self.settings.mute_native:
+                mute = asyncio.create_task(self._mute_native())
             while (text := await outbox.take()) is not None:
                 if mute:
+                    # From here on the voice is ours: stop silencing the speaker.
                     await self._stop(mute)
                     mute = None
                 spoken.append(text)
-                await self.speaker.say(text)
+                try:
+                    await self.speaker.say(text)
+                except asyncio.CancelledError:
+                    raise  # talked over: part of this piece was heard
+                except Exception:
+                    spoken.pop()  # the speaker never said it
+                    raise
+            if not spoken:
+                # The stream ended without a word, for instance when thinking
+                # used up the whole output budget. Silence is not an answer.
+                raise LLMError("the model returned no text")
             completed = True
             self.answered += 1
         except LLMRefused as error:
             log.warning("%s", error)
+            await self._stop(mute)
             await self._apologise(query, refused=True)
         except LLMError as error:
             self.last_error = str(error)
             log.error("No answer from the model: %s", error)
+            await self._stop(mute)
             await self._apologise(query, refused=False)
         except asyncio.CancelledError:
             raise
-        except Exception as error:  # a speaker failure must not end the loop
+        except Exception as error:  # nothing here may end the listening loop
             self.last_error = str(error)
-            log.exception("Could not speak the answer")
+            log.exception("Could not answer %r", query)
         finally:
-            await self._stop(mute)
-            await self._stop(producer)
-            pending.commit(None if completed else "".join(spoken))
+            # Shielded so a second cancellation cannot skip the log entry.
+            await asyncio.shield(
+                self._finish(pending, producer, mute, spoken, completed)
+            )
         if self.settings.continuous:
             try:
                 await self.speaker.wake()
             except Exception as error:
                 log.warning("Could not re-open the microphone: %s", error)
+
+    async def _finish(
+        self,
+        pending: PendingReply | None,
+        producer: asyncio.Task[None] | None,
+        mute: asyncio.Task[None] | None,
+        spoken: list[str],
+        completed: bool,
+    ) -> None:
+        for task in (mute, producer):
+            if task and not task.done():
+                task.cancel()
+        for task in (mute, producer):
+            if task:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+        if pending:
+            try:
+                pending.commit(None if completed else "".join(spoken))
+            except Exception:
+                log.exception("Could not log the answer")
 
     async def _produce(self, pending: PendingReply, outbox: _Outbox) -> None:
         try:

@@ -43,14 +43,22 @@ What you can and cannot do: you cannot switch lights, play music, set alarms or 
 control devices. The speaker's built-in assistant handles those commands by \
 itself, so if someone asks you for one, say it is best to ask the speaker \
 directly. You have no live internet access; say so when a question needs \
-current information you do not have.
+current information you do not have.\
+"""
 
+MEMORY_ON = """\
 Memory: you keep long-term memory between conversations. The "memory" section \
 below holds facts you saved earlier and "recent conversations" summarises \
 earlier sessions. Use them naturally, as someone who knows this household would, \
 without announcing that you are consulting memory. New things worth keeping are \
 saved automatically after each conversation, so when someone asks you to \
 remember something, just confirm it.\
+"""
+
+MEMORY_OFF = """\
+Memory: you do not keep anything between conversations. Within this conversation \
+you remember what was said; if someone asks you to remember something for later, \
+tell them you will not be able to recall it next time.\
 """
 
 DOCUMENTS_INTRO = (
@@ -80,6 +88,7 @@ def build_system(
     summaries: list[Session],
 ) -> list[SystemBlock]:
     stable = INSTRUCTIONS.format(name=settings.assistant_name)
+    stable += "\n\n" + (MEMORY_ON if settings.memory_enabled else MEMORY_OFF)
     if settings.persona:
         stable += f"\n\nAbout you and this household:\n{settings.persona.strip()}"
     if documents:
@@ -93,6 +102,8 @@ def build_system(
             + "\n</documents>"
         )
     blocks = [SystemBlock(stable, cache=True)]
+    if not settings.memory_enabled:
+        return blocks
 
     tz = get_timezone(settings)
     remembered = "<memory>\n"

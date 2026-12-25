@@ -9,6 +9,7 @@ A plain-text transcript is also appended per day for people to read.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from xiaobrain.text import estimate_tokens
+
+log = logging.getLogger("xiaobrain.store")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -329,20 +332,30 @@ class Store:
 
     # --- helpers --------------------------------------------------------
     def _write_memory_file(self) -> None:
-        if self.memory_file:
+        if not self.memory_file:
+            return
+        try:
             self.memory_file.write_text(
                 export_memory_markdown(self.memories()), encoding="utf-8"
             )
+        except OSError as error:
+            log.warning("Could not write %s: %s", self.memory_file, error)
 
     def _append_transcript(
         self, ts_ms: int, label: str, text: str, tz: tzinfo | None
     ) -> None:
+        """Add a line to the day's readable log. The database is the record, so a
+        problem with this file must never stop a conversation."""
         if not self.transcript_dir:
             return
         when = datetime.fromtimestamp(ts_ms / 1000, tz)
-        path = self.transcript_dir / f"{when:%Y-%m-%d}.md"
-        with path.open("a", encoding="utf-8") as f:
-            f.write(f"- {when:%H:%M:%S} **{label}**: {text}\n")
+        try:
+            self.transcript_dir.mkdir(parents=True, exist_ok=True)
+            path = self.transcript_dir / f"{when:%Y-%m-%d}.md"
+            with path.open("a", encoding="utf-8") as f:
+                f.write(f"- {when:%H:%M:%S} **{label}**: {text}\n")
+        except OSError as error:
+            log.warning("Could not write the transcript: %s", error)
 
 
 def _turn(row: sqlite3.Row) -> Turn:

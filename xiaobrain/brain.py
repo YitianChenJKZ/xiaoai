@@ -134,6 +134,8 @@ class Brain:
         ``force`` also takes sessions that are still within the idle window, but
         never one whose answer is still being spoken.
         """
+        if not self.settings.memory_enabled:
+            return 0  # sessions stay as they are, for the day memory is enabled
         async with self._distilling:  # two runs would save each memory twice
             cutoff = now_ms() + 1 if force else now_ms() - self.idle_ms
             done = 0
@@ -143,8 +145,7 @@ class Brain:
                 if self._failed.get(session.id, 0) >= 3 and not force:
                     continue
                 try:
-                    await self.consolidate(session)
-                    done += 1
+                    done += await self.consolidate(session)
                 except Exception as error:
                     # Counted whatever it is, so one bad session is parked after
                     # three tries instead of being retried forever.
@@ -157,11 +158,12 @@ class Brain:
                         log.exception("Could not distill session %s", session.id)
             return done
 
-    async def consolidate(self, session: Session) -> MemoryUpdate | None:
+    async def consolidate(self, session: Session) -> bool:
+        """Distill one session. False when it was left for a later run."""
         turns = self.store.session_turns(session.id)
-        if not turns or not self.settings.memory_enabled:
+        if not turns:
             self.store.finish_session(session.id, "")
-            return None
+            return True
         existing = self.store.memories()
         known = "\n".join(f"[{m.id}] {m.text}" for m in existing) or "(empty)"
         lines = []
@@ -179,6 +181,16 @@ class Brain:
             "merge related entries with `update` and `remove` to make room."
         )
         update = await self.llm.extract(CONSOLIDATE_SYSTEM, prompt, MemoryUpdate)
+
+        latest = self.store.session_turns(session.id, 1)
+        if latest and latest[-1].id != turns[-1].id:
+            # The household kept talking while the model worked. Closing the
+            # session now would leave those turns out of memory for good, so
+            # drop this result and let a later run take the whole conversation.
+            log.info(
+                "Session %s is still active; it will be distilled later", session.id
+            )
+            return False
 
         valid = {m.id for m in existing}
         texts = {m.text for m in existing}
@@ -202,7 +214,7 @@ class Brain:
             len(update.update),
             len(update.remove),
         )
-        return update
+        return True
 
     async def maintain(self, interval: float = 30.0) -> None:
         """Background loop that distills sessions once they go quiet."""

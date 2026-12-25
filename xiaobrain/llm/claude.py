@@ -105,6 +105,14 @@ class ClaudeLLM(LLM):
         if final.stop_reason == "refusal":
             category = getattr(final.stop_details, "category", None)
             raise LLMRefused(f"Claude declined this request (category: {category})")
+        if final.stop_reason == "max_tokens" and not any(
+            block.type == "text" and block.text.strip() for block in final.content
+        ):
+            # Thinking used the whole budget; staying silent would pass for an answer.
+            raise LLMError(
+                "Claude ran out of output tokens before saying anything. "
+                "Raise `max_tokens` or lower `effort`."
+            )
 
     async def extract(self, system: str, prompt: str, schema: type[SchemaT]) -> SchemaT:
         request: dict[str, Any] = {

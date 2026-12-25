@@ -11,11 +11,26 @@ _SOFT_STOPS = "，,、：:"
 _SOFT_LIMIT = 60
 
 _CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\((?:[^)]+)\)")
-_URL = re.compile(r"https?://\S+")
-_MD_MARKS = re.compile(r"[*_`#~>|]+")
-_LIST_MARK = re.compile(r"(?m)^\s*(?:[-+•]|\d+[.)])\s+")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)\s]+\)")
+# Only characters a URL can contain, so Chinese text right after one survives.
+_URL = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+_BOLD = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+_EMPHASIS = re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])")
+_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_CODE = re.compile(r"`{1,3}([^`]*)`{1,3}")
+_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_QUOTE = re.compile(r"(?m)^[ \t]{0,3}>[ \t]?")
+_LIST_MARK = re.compile(r"(?m)^[ \t]*(?:[-+*•]|\d+[.)])[ \t]+")
+_TABLE_ROW = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
 _SPACES = re.compile(r"[ \t\r\f\v]+")
+# Symbols between two numbers are read as words, never dropped: "8~10" must
+# not become "810".
+_BETWEEN_NUMBERS = (
+    (re.compile(r"(?<=\d)\s*[~～]\s*(?=\d)"), "到", " to "),
+    (re.compile(r"(?<=\d)\s*[*×]\s*(?=\d)"), "乘以", " times "),
+    (re.compile(r"(?<=\d)\s*>\s*(?=\d)"), "大于", " is greater than "),
+    (re.compile(r"(?<=\d)\s*<\s*(?=\d)"), "小于", " is less than "),
+)
 
 
 def _cut_point(buffer: str) -> int:
@@ -28,8 +43,15 @@ def _cut_point(buffer: str) -> int:
             # A full stop followed by a space ends a sentence; "3.14" does not.
             return index + 1
     if len(buffer) >= _SOFT_LIMIT:
-        for index in range(len(buffer) - 1, -1, -1):
-            if buffer[index] in _SOFT_STOPS:
+        for index in range(len(buffer) - 1, 0, -1):
+            if buffer[index] not in _SOFT_STOPS:
+                continue
+            inside_number = (
+                buffer[index - 1].isdigit()
+                and index + 1 < len(buffer)
+                and buffer[index + 1].isdigit()
+            )
+            if not inside_number:  # "1,000" and "3:30" stay in one piece
                 return index + 1
     return 0
 
@@ -49,11 +71,22 @@ async def speech_chunks(deltas: AsyncIterator[str]) -> AsyncIterator[str]:
 
 
 def for_speech(text: str) -> str:
-    """Remove what a TTS engine would read aloud badly (markdown, links)."""
+    """Rewrite text so a TTS engine reads it well: no markdown marks, no links."""
+    chinese = bool(_CJK.search(text))
     text = _MD_LINK.sub(r"\1", text)
     text = _URL.sub("", text)
+    for pattern, zh, en in _BETWEEN_NUMBERS:
+        text = pattern.sub(zh if chinese else en, text)
+    text = _TABLE_ROW.sub(
+        lambda row: row.group().strip(" \t|").replace("|", "，"), text
+    )
+    text = _HEADING.sub("", text)
+    text = _QUOTE.sub("", text)
     text = _LIST_MARK.sub("", text)
-    text = _MD_MARKS.sub("", text)
+    text = _BOLD.sub(r"\2", text)
+    text = _EMPHASIS.sub(r"\1", text)
+    text = _STRIKE.sub(r"\1", text)
+    text = _CODE.sub(r"\1", text)
     text = re.sub(r"\s*\n+\s*", "，", text.strip())
     text = _SPACES.sub(" ", text)
     return re.sub(r"，{2,}", "，", text).strip("， ")
