@@ -326,7 +326,10 @@ def main(argv: list[str] | None = None) -> None:
         level=logging.DEBUG if settings.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    logging.getLogger("miservice").setLevel(logging.WARNING)
+    if not settings.verbose:
+        # The client logs a traceback for every failed login; xiaobrain reports
+        # those failures itself, with what to do about them.
+        logging.getLogger("miservice").setLevel(logging.CRITICAL)
     command = options.command
     try:
         if command == "run":

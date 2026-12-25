@@ -145,9 +145,16 @@ class Brain:
                 try:
                     await self.consolidate(session)
                     done += 1
-                except LLMError as error:
+                except Exception as error:
+                    # Counted whatever it is, so one bad session is parked after
+                    # three tries instead of being retried forever.
                     self._failed[session.id] = self._failed.get(session.id, 0) + 1
-                    log.warning("Could not distill session %s: %s", session.id, error)
+                    if isinstance(error, LLMError):
+                        log.warning(
+                            "Could not distill session %s: %s", session.id, error
+                        )
+                    else:
+                        log.exception("Could not distill session %s", session.id)
             return done
 
     async def consolidate(self, session: Session) -> MemoryUpdate | None:

@@ -314,6 +314,10 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue((host_data / "mi.token").exists())
         self.assertFalse(host.task.done())
+        # With no password to offer, none is posted: no failed login is added
+        # to the account while the service waits for a new token.
+        self.assertEqual(self.cloud.count("login-failed"), 0)
+        self.assertEqual(self.cloud.password_logins, 1)
 
     async def test_two_speakers_need_a_choice(self):
         self.cloud.add_speaker(name="卧室的小爱", hardware="L05C")
