@@ -1,16 +1,17 @@
 # xiaobrain on AWS
 
-One small EC2 instance runs the container. The image is stored in ECR, the three
-secrets in SSM Parameter Store, and memory on the instance's encrypted disk.
+One small EC2 instance runs the container. The image is stored in ECR, settings
+and secrets in SSM Parameter Store, and memory on its own encrypted disk.
 Nothing is reachable from the internet: you open the admin page through an SSM
 tunnel.
 
-This template passes `cfn-lint` but has not been deployed to a real AWS account
-from this repository's test setup, so treat the first deployment as the test.
+This template passes `cfn-lint` and its start-up script was exercised with
+stand-in commands, but it has not been deployed to a real AWS account from this
+repository's test setup. Treat the first deployment as the test.
 
-Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 8 GB of disk and the
-public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough memory
-for the container, with little to spare.
+Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 12 GB of disk and
+the public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough
+memory for the container, with little to spare.
 
 You need the AWS CLI, Docker, and the
 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
@@ -41,10 +42,11 @@ aws ecr get-login-password --region "$REGION" | docker login --username AWS --pa
 docker buildx build --platform linux/arm64 -f deploy/Dockerfile -t "$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/xiaobrain:latest" --push .
 ```
 
-## 2. Store the secrets
+## 2. Store the settings and secrets
 
-Each parameter under `/xiaobrain` becomes an environment variable of the
-container. `read -rs` keeps the value out of your shell history.
+Each parameter directly under `/xiaobrain` becomes an environment variable of
+the container, and is read again every time the service starts. `read -rs`
+keeps a secret out of your shell history.
 
 The model key:
 
@@ -64,13 +66,27 @@ A password of your choice for the admin page:
 read -rs VALUE && aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/XIAOBRAIN_ADMIN_TOKEN --value "$VALUE"
 ```
 
+Your time zone, so the assistant knows what time it is where you are:
+
+```shell
+aws ssm put-parameter --region "$REGION" --type String --overwrite --name /xiaobrain/XIAOBRAIN_TIMEZONE --value Europe/London
+```
+
 Any other setting can be added the same way, for example
 `/xiaobrain/XIAOBRAIN_PERSONA` or `/xiaobrain/XIAOBRAIN_MODEL`.
 
 ## 3. Deploy
 
+The template wants the id of an Amazon Linux 2023 arm64 image. Look up the
+current one once; the stack then keeps using it, so later updates do not
+replace the instance:
+
 ```shell
-aws cloudformation deploy --region "$REGION" --stack-name xiaobrain --template-file deploy/aws/template.yaml --capabilities CAPABILITY_IAM --parameter-overrides "ImageUri=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/xiaobrain:latest"
+AMI=$(aws ssm get-parameter --region "$REGION" --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text)
+```
+
+```shell
+aws cloudformation deploy --region "$REGION" --stack-name xiaobrain --template-file deploy/aws/template.yaml --capabilities CAPABILITY_IAM --parameter-overrides "ImageUri=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/xiaobrain:latest" "AmiId=$AMI"
 ```
 
 ```shell
@@ -94,8 +110,8 @@ Read the log:
 aws ssm start-session --region "$REGION" --target "$INSTANCE" --document-name AWS-StartInteractiveCommand --parameters '{"command":["sudo docker logs --tail 100 -f xiaobrain"]}'
 ```
 
-After pushing a new image or changing a secret, restart the service; it fetches
-both again:
+After pushing a new image or changing a setting or secret, restart the service.
+It fetches the image and every parameter again:
 
 ```shell
 aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE" --document-name AWS-RunShellScript --parameters '{"commands":["systemctl restart xiaobrain"]}'
@@ -103,8 +119,17 @@ aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE" --document-na
 
 If the Xiaomi login expires (the admin page status says so), run
 `xiaobrain login --export` at home, store the new `XIAOBRAIN_MI_TOKEN` as in
-step 2, and restart the service as above. A changed secret replaces the old
-token.
+step 2, and restart the service. A changed secret replaces the old token.
 
-Memory lives on the instance disk (`/var/lib/xiaobrain`). Deleting the stack
-deletes it; take an EBS snapshot first if you want to keep it.
+## Where the memory lives
+
+Memory, documents, logs and the Xiaomi token are on a separate 4 GB disk
+(`DataVolume` in the template), mounted at `/var/lib/xiaobrain`. It is not part
+of the instance, and CloudFormation takes a snapshot of it if the stack is
+deleted or the disk is ever replaced.
+
+When you run step 3 again later, leave `AmiId` out so the stack keeps the image
+it has. Passing a different `AmiId` makes CloudFormation build a new instance;
+the update then stops and rolls back rather than move the data disk, which is
+the safe outcome. To move to a newer system image deliberately, take a snapshot
+of the data disk first.

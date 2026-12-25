@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,6 +183,74 @@ class SettingsTests(unittest.TestCase):
                 Settings.load(path, env={})
             with self.assertRaises(ValueError):
                 Settings.load(None, env={"XIAOBRAIN_CONTINUOUS": "maybe"})
+
+    def test_environment_values(self):
+        def load(**env):
+            return Settings.load(None, env=env)
+
+        # Regular expressions contain commas, so a list is a JSON array or one
+        # item per line; only keywords may be a comma-separated line.
+        patterns = [r"(音量|声音).{0,4}(大|小)", r"^(开灯,关灯)$"]
+        for raw in (json.dumps(patterns), "\n".join(patterns)):
+            self.assertEqual(
+                load(XIAOBRAIN_NATIVE_PATTERNS=raw).native_patterns, patterns
+            )
+        self.assertEqual(
+            load(XIAOBRAIN_NATIVE_PATTERNS=patterns[0]).native_patterns, patterns[:1]
+        )
+        self.assertEqual(load(XIAOBRAIN_KEYWORDS='["嘿", "请"]').keywords, ["嘿", "请"])
+        # An empty variable means "not set", as an empty key in a file does.
+        blank = load(
+            XIAOBRAIN_CONTINUOUS="",
+            XIAOBRAIN_KEYWORDS="",
+            XIAOBRAIN_MODEL="",
+            XIAOBRAIN_MAX_TOKENS="",
+            MI_USER="",
+        )
+        self.assertEqual(
+            (blank.continuous, blank.keywords, blank.model, blank.max_tokens),
+            (True, ["请问", "请", "帮我"], "claude-opus-5-6", 8000),
+        )
+        problems = {
+            "XIAOBRAIN_MAX_TOKENS": ("many", "XIAOBRAIN_MAX_TOKENS: expected a number"),
+            "XIAOBRAIN_NATIVE_PATTERNS": ('["a", 1]', "JSON array of strings"),
+            "XIAOBRAIN_KEYWORDS": ("[oops", "not a valid JSON array"),
+        }
+        for name, (value, message) in problems.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                load(**{name: value})
+
+    def test_mistakes_are_named_at_start(self):
+        mistakes = {
+            "timezone": ({"timezone": "Asia/Beijing"}, "not an IANA zone name"),
+            "regex": (
+                {"native_patterns": ["^(开灯"]},
+                "native_patterns: .* not a valid",
+            ),
+            "port": ({"admin_port": 70000}, "admin_port must be 0 to 65535"),
+            "timeout": ({"reply_timeout": 0}, "must be positive"),
+            # A key from a settings file outranks the SDK's own variable, so a
+            # provider switched on the command line must not get the other's key.
+            "claude key to openai": (
+                {"provider": "openai", "api_key": "sk-ant-abc"},
+                "looks like a key for claude",
+            ),
+            "openai key to claude": (
+                {"provider": "claude", "api_key": "sk-proj-abc"},
+                "looks like a key for openai",
+            ),
+        }
+        for label, (options, message) in mistakes.items():
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+                Settings(**options)
+        self.assertEqual(Settings(timezone="Europe/London").timezone, "Europe/London")
+        self.assertEqual(Settings(api_key="sk-ant-abc").api_key, "sk-ant-abc")
+        self.assertEqual(Settings(api_key="test").api_key, "test")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "broken.yaml"
+            path.write_text("provider: [claude\n")
+            with self.assertRaisesRegex(ValueError, "cannot be read as settings"):
+                Settings.load(path, env={})
 
 
 class TextTests(unittest.IsolatedAsyncioTestCase):

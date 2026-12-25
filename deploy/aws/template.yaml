@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  xiaobrain on one small EC2 instance. The container image comes from ECR and
-  the secrets from SSM Parameter Store. No inbound port is opened: the admin
-  page is reached through SSM port forwarding.
+  xiaobrain on one small EC2 instance. The container image comes from ECR, the
+  settings and secrets from SSM Parameter Store, and memory lives on its own
+  disk that outlives the instance. No inbound port is opened: the admin page is
+  reached through SSM port forwarding.
 
 Parameters:
   ImageUri:
@@ -11,6 +12,12 @@ Parameters:
       The xiaobrain image in ECR, for example
       123456789012.dkr.ecr.eu-west-2.amazonaws.com/xiaobrain:latest
     AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+$
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      An Amazon Linux 2023 arm64 image. Given as a fixed id on purpose: an
+      alias for "the latest" would change between stack updates and make
+      CloudFormation replace the instance.
   ParameterPrefix:
     Type: String
     Default: /xiaobrain
@@ -23,13 +30,6 @@ Parameters:
     Default: t4g.micro
     AllowedValues: [t4g.nano, t4g.micro, t4g.small]
     Description: Arm instances; the image must be built for linux/arm64.
-  Timezone:
-    Type: String
-    Default: Asia/Shanghai
-    Description: IANA time zone for the time the assistant sees.
-  LatestAmi:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
 
 Resources:
   Role:
@@ -66,11 +66,36 @@ Resources:
     Properties:
       GroupDescription: xiaobrain - outbound only, no inbound access
 
+  # Memory, documents, logs and the Xiaomi token. A disk of its own, so it is
+  # not tied to the life of the instance, and a snapshot is kept if the stack
+  # or this volume is ever deleted or replaced.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Size: 4
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - Key: Name
+          Value: xiaobrain-data
+
+  DataAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+      Device: /dev/sdf
+
   Instance:
     Type: AWS::EC2::Instance
     Properties:
-      ImageId: !Ref LatestAmi
+      ImageId: !Ref AmiId
       InstanceType: !Ref InstanceType
+      # The same zone as the data disk, which can only attach within its zone.
+      AvailabilityZone: !Select [0, !GetAZs ""]
       IamInstanceProfile: !Ref InstanceProfile
       SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
       MetadataOptions:
@@ -90,15 +115,30 @@ Resources:
           set -euo pipefail
           dnf install -y docker
           systemctl enable --now docker
-          mkdir -p /var/lib/xiaobrain
 
-          # Runs at every boot and on `systemctl restart xiaobrain`: fetch the
-          # current secrets and image, then (re)start the container.
+          # Runs at every boot and on `systemctl restart xiaobrain`: mount the
+          # data disk, fetch the current settings and image, (re)start the
+          # container. Nothing here is fixed at first boot except the image name.
           cat > /usr/local/bin/xiaobrain-start <<'SCRIPT'
           #!/bin/bash
           set -euo pipefail
           REGION=${AWS::Region}
           IMAGE=${ImageUri}
+          DATA=/var/lib/xiaobrain
+          DISK=/dev/sdf
+
+          # The data disk is attached a moment after the instance starts.
+          for _ in $(seq 1 90); do
+            [ -e "$DISK" ] && break
+            sleep 2
+          done
+          if ! mountpoint -q "$DATA"; then
+            # A disk that already holds a filesystem is never formatted again.
+            blkid "$DISK" >/dev/null 2>&1 || mkfs -t xfs "$DISK"
+            mkdir -p "$DATA"
+            mount "$DISK" "$DATA"
+          fi
+
           umask 077
           aws ssm get-parameters-by-path --region "$REGION" \
             --path "${ParameterPrefix}" --with-decryption \
@@ -110,13 +150,11 @@ Resources:
             docker login --username AWS --password-stdin "${!IMAGE%%/*}"
           docker pull "$IMAGE"
           docker rm -f xiaobrain 2>/dev/null || true
-          # Memory, logs and the Xiaomi token live in /var/lib/xiaobrain on the
-          # instance disk. The admin page listens on the instance's loopback only.
+          # The admin page listens on the instance's loopback only.
           docker run -d --name xiaobrain --restart unless-stopped \
             --env-file /etc/xiaobrain.env \
-            -e XIAOBRAIN_TIMEZONE=${Timezone} \
             -p 127.0.0.1:8080:8080 \
-            -v /var/lib/xiaobrain:/data \
+            -v "$DATA":/data \
             "$IMAGE"
           SCRIPT
           chmod 755 /usr/local/bin/xiaobrain-start
@@ -144,3 +182,6 @@ Outputs:
   InstanceId:
     Description: Use with `aws ssm start-session --target` for logs and the admin page.
     Value: !Ref Instance
+  DataVolumeId:
+    Description: The disk that holds memory, documents and the Xiaomi token.
+    Value: !Ref DataVolume

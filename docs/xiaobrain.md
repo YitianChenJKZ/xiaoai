@@ -86,8 +86,12 @@ pdm run xiaobrain ask "用一句话介绍你自己"     # the model answers in t
 ```
 
 `ask` needs model credentials: `ant auth login` or `ANTHROPIC_API_KEY` for
-Claude (ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart),
-or `--provider openai` with `OPENAI_API_KEY`.
+Claude (ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart).
+For OpenAI set `OPENAI_API_KEY` and put `--provider openai` before the command:
+
+```shell
+pdm run xiaobrain --provider openai ask "用一句话介绍你自己"
+```
 
 Then run the whole thing and talk to the speaker:
 
@@ -134,8 +138,14 @@ from `deploy/Dockerfile`. Ready-made targets:
 - **AWS**: `deploy/aws/` has a CloudFormation template for one small EC2
   instance with the secrets in SSM Parameter Store and no inbound port. Follow
   `deploy/aws/README.md`.
-- **Fly.io**: `deploy/fly.toml`.
-- **Any server with Docker**: `deploy/docker-compose.yml`.
+- **Fly.io**: `fly.toml` in the repository root; the commands are in its header.
+- **Any server with Docker**: `deploy/docker-compose.yml`. It publishes the
+  admin page on the server's loopback only; reach it with
+  `ssh -L 8080:127.0.0.1:8080 your-server`.
+
+The admin page speaks plain HTTP. Never publish its port to the internet as it
+is: put it behind HTTPS (Fly does this), or keep it on loopback and use a tunnel
+(the AWS and Compose examples do this).
 
 Whatever the host, it needs three secrets:
 
@@ -162,7 +172,9 @@ examples are configured that way.
 
 All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
-environment; the environment wins over the file. The ones that matter most:
+environment; the environment wins over the file, and an empty variable counts
+as not set. A list setting in the environment is a JSON array or one item per
+line (`keywords` may also be separated by commas). The ones that matter most:
 
 | Setting | Meaning | Default |
 | --- | --- | --- |

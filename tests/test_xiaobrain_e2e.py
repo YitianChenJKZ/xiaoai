@@ -758,33 +758,89 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandLine(unittest.IsolatedAsyncioTestCase):
-    async def test_ask_and_log_through_the_real_entry_point(self):
+    """The real entry point as a separate process, against a fake model API."""
+
+    async def asyncSetUp(self) -> None:
         isolate(self)
-        async with FakeAnthropic(reply="我是 Claude，很高兴认识你。") as server:
-            with tempfile.TemporaryDirectory() as tmp:
-                env = {
-                    **os.environ,
-                    "XIAOBRAIN_DATA_DIR": tmp,
-                    "XIAOBRAIN_API_BASE": server.base_url,
-                    "XIAOBRAIN_API_KEY": "test-key",
-                }
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.server = FakeAnthropic(
+            reply=lambda body, headers: "你说的是："
+            + user_texts(body)[-1].split("] ", 1)[1]
+            + "。"
+        )
+        await self.server.start()
+        self.addAsyncCleanup(self.server.stop)
 
-                def run(*args):
-                    return subprocess.run(
-                        [sys.executable, "-m", "xiaobrain", *args],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
+    async def run_cli(self, *args: str, stdin: str | None = None, **env: str):
+        environment = {
+            **os.environ,
+            "XIAOBRAIN_DATA_DIR": self.tmp.name,
+            "XIAOBRAIN_API_BASE": self.server.base_url,
+            "XIAOBRAIN_API_KEY": "test-key",
+            **env,
+        }
 
-                asked = await asyncio.to_thread(run, "ask", "你是谁")
-                self.assertEqual(asked.returncode, 0, asked.stderr)
-                self.assertEqual(asked.stdout.strip(), "我是 Claude，很高兴认识你。")
-                log = await asyncio.to_thread(run, "log")
-                self.assertIn("Person: 你是谁", log.stdout)
-                self.assertIn("Claude: 我是 Claude，很高兴认识你。", log.stdout)
-                self.assertEqual(server.requests[0].body["model"], "claude-opus-5-6")
+        def run():
+            return subprocess.run(
+                [sys.executable, "-m", "xiaobrain", *args],
+                env=environment,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        return await asyncio.to_thread(run)
+
+    async def test_ask_and_log(self):
+        asked = await self.run_cli("ask", "你是谁")
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        self.assertEqual(asked.stdout.strip(), "你说的是：你是谁。")
+        log = await self.run_cli("log")
+        self.assertIn("Person: 你是谁", log.stdout)
+        self.assertIn("Claude: 你说的是：你是谁。", log.stdout)
+        self.assertEqual(self.server.requests[0].body["model"], "claude-opus-5-6")
+
+    async def test_chat_answers_every_line_in_turn(self):
+        # Piped or pasted lines arrive faster than answers; none may be lost,
+        # and a device command is still left to the speaker.
+        chat = await self.run_cli("chat", stdin="你好\n打开客厅的灯\n今天过得怎么样\n")
+        self.assertEqual(chat.returncode, 0, chat.stderr)
+        answers = [
+            line for line in chat.stdout.splitlines() if line.startswith("Claude:")
+        ]
+        self.assertEqual(
+            answers, ["Claude: 你说的是：你好。", "Claude: 你说的是：今天过得怎么样。"]
+        )
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertNotIn("HTTP Request", chat.stderr)
+
+    async def test_operator_mistakes_end_in_one_line(self):
+        cases = {
+            "unknown zone": (
+                ("log",),
+                {"XIAOBRAIN_TIMEZONE": "Asia/Beijing"},
+                "Settings problem: timezone",
+            ),
+            "bad pattern": (
+                ("log",),
+                {"XIAOBRAIN_NATIVE_PATTERNS": "^(开灯"},
+                "Settings problem: native_patterns",
+            ),
+            "missing file": (("doc", "add", "/no/such/file.md"), {}, "Error: "),
+            "binary file": (
+                ("doc", "add", sys.executable),
+                {},
+                "Only UTF-8 text and PDF",
+            ),
+        }
+        for label, (args, env, message) in cases.items():
+            with self.subTest(label):
+                result = await self.run_cli(*args, **env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

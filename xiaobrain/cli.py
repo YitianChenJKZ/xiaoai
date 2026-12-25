@@ -19,7 +19,7 @@ from xiaobrain.documents import NotADocument, document_text
 from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
 from xiaobrain.prompt import get_timezone
-from xiaobrain.store import DocumentTooLarge, Store
+from xiaobrain.store import DocumentTooLarge, Store, now_ms
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -137,7 +137,9 @@ async def cmd_run(settings: Settings) -> None:
         await engine.run()
     finally:
         if admin:
-            await admin.cleanup()
+            # A request still in flight must not hold up a host's shutdown.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(admin.cleanup(), 3)
         await speaker.close()
         await llm.close()
         store.close()
@@ -238,15 +240,21 @@ async def cmd_chat(settings: Settings) -> None:
     settings.mute_native = False
     store = open_store(settings)
     llm = get_llm(settings)
-    engine = Engine(
-        settings,
-        store,
-        Brain(settings, store, llm),
-        ConsoleSpeaker(settings.assistant_name),
-    )
+    speaker = ConsoleSpeaker(settings.assistant_name)
+    engine = Engine(settings, store, Brain(settings, store, llm), speaker)
     try:
-        await engine.run()
+        await speaker.start()
+        while True:
+            try:
+                heard = await speaker.listen()
+            except EOFError:
+                break
+            # One line at a time: unlike speech, typed or piped lines arrive
+            # faster than answers, and must not talk over them.
+            await engine.handle(heard)
+            await engine.idle()
     finally:
+        await engine._stop(engine._answer)
         await llm.close()
         store.close()
 
@@ -257,6 +265,9 @@ async def cmd_distill(settings: Settings) -> None:
     try:
         done = await Brain(settings, store, llm).consolidate_due(force=True)
         print(f"Distilled {done} conversation(s).")
+        waiting = len(store.sessions_to_consolidate(now_ms() + 1))
+        if waiting and settings.memory_enabled:
+            print(f"{waiting} could not be distilled yet; the reason is logged above.")
         for memory in store.memories():
             print(f"[{memory.id}] {memory.text}")
     finally:
@@ -346,6 +357,9 @@ def main(argv: list[str] | None = None) -> None:
         # The client logs a traceback for every failed login; xiaobrain reports
         # those failures itself, with what to do about them.
         logging.getLogger("miservice").setLevel(logging.CRITICAL)
+        # One line per HTTP request is too much for a service that polls.
+        for noisy in ("httpx", "httpx2", "httpcore", "httpcore2"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
     command = options.command
     try:
         if command == "run":
@@ -371,7 +385,7 @@ def main(argv: list[str] | None = None) -> None:
                 cmd_memory(settings, options)
         elif command == "log":
             cmd_log(settings, options.n)
-    except (LLMError, DocumentTooLarge, ValueError) as error:
+    except (LLMError, DocumentTooLarge, ValueError, OSError) as error:
         raise SystemExit(f"Error: {error}")
     except Exception as error:
         from xiaobrain.speaker.xiaomi import SpeakerError

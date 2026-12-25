@@ -7,7 +7,7 @@ provider: claude            # claude or openai
 # api_key: ""               # default: ANTHROPIC_API_KEY / OPENAI_API_KEY
 # effort: low               # reasoning effort; lower answers sooner
 # reply_timeout: 30         # seconds to wait for the first words before apologising
-assistant_name: Claude      # how the assistant refers to itself
+# assistant_name: Claude    # how the assistant refers to itself (default follows the provider)
 persona: ""                 # extra instructions, e.g. who lives in the home
 timezone: Asia/Shanghai
 
@@ -23,6 +23,7 @@ mute_native: true           # cut off the built-in assistant's own answer
 mode: all                   # all: everything except device commands; keyword: only after a keyword
 keywords: ["请问", "请", "帮我"]
 # native_patterns: []       # regular expressions for commands left to the built-in assistant
+#                           # (as XIAOBRAIN_NATIVE_PATTERNS: a JSON array, or one pattern per line)
 
 # --- memory and context ---
 data_dir: ./xiaobrain-data

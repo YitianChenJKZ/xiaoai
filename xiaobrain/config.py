@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -175,6 +177,44 @@ class Settings:
             raise ValueError("mode `keyword` needs at least one entry in `keywords`")
         if not self.token_path:
             self.token_path = str(Path(self.data_dir) / "mi.token")
+        self._validate()
+
+    def _validate(self) -> None:
+        """Catch an operator's slip here, with the setting's name, not later."""
+        if self.timezone:
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, ValueError) as error:
+                raise ValueError(
+                    f"timezone {self.timezone!r} is not an IANA zone name such as "
+                    "Asia/Shanghai or Europe/London"
+                ) from error
+        for pattern in self.native_patterns:
+            try:
+                re.compile(pattern)
+            except re.error as error:
+                raise ValueError(
+                    f"native_patterns: {pattern!r} is not a valid regular "
+                    f"expression ({error})"
+                ) from error
+        if not 0 <= self.admin_port <= 65535:
+            raise ValueError(f"admin_port must be 0 to 65535, got {self.admin_port}")
+        if self.reply_timeout <= 0 or self.poll_interval <= 0:
+            raise ValueError("reply_timeout and poll_interval must be positive")
+        key = self.api_key
+        other = (
+            "claude"
+            if key.startswith("sk-ant-")
+            else "openai" if key.startswith("sk-") else ""
+        )
+        if other and other != self.provider:
+            # A key in a settings file outranks the SDK's own variable, so a
+            # provider switched on the command line would send it to the wrong
+            # company.
+            raise ValueError(
+                f"api_key looks like a key for {other}, but provider is "
+                f"{self.provider!r}; set the matching key or remove `api_key`"
+            )
 
     @property
     def data_path(self) -> Path:
@@ -202,7 +242,7 @@ class Settings:
                 values[name] = env[key]
         for name, kind in types.items():
             raw = env.get(f"XIAOBRAIN_{name.upper()}")
-            if raw is not None:
+            if raw:  # an empty variable means "not set", as in a settings file
                 values[name] = _coerce(name, str(kind), raw)
         for name, value in (overrides or {}).items():
             if value is None:
@@ -215,8 +255,11 @@ class Settings:
     @staticmethod
     def _read_file(config_path: str | os.PathLike[str], types: dict[str, Any]) -> dict:
         path = Path(config_path)
-        with path.open("rb") as f:
-            data = json.load(f) if path.suffix == ".json" else yaml.safe_load(f)
+        try:
+            with path.open("rb") as f:
+                data = json.load(f) if path.suffix == ".json" else yaml.safe_load(f)
+        except (yaml.YAMLError, json.JSONDecodeError) as error:
+            raise ValueError(f"{path} cannot be read as settings: {error}") from error
         if data is None:
             return {}
         if not isinstance(data, dict):
@@ -262,17 +305,41 @@ def _check(path: Path, name: str, kind: str, value: Any) -> Any:
 
 
 def _coerce(name: str, kind: str, raw: str) -> Any:
+    variable = f"XIAOBRAIN_{name.upper()}"
     if "bool" in kind:
         lowered = raw.strip().lower()
         if lowered in _TRUE:
             return True
         if lowered in _FALSE:
             return False
-        raise ValueError(f"XIAOBRAIN_{name.upper()}: expected a boolean, got {raw!r}")
+        raise ValueError(f"{variable}: expected a boolean, got {raw!r}")
     if "list" in kind:
-        return [part.strip() for part in raw.split(",") if part.strip()]
-    if "int" in kind:
-        return int(raw)
-    if "float" in kind:
-        return float(raw)
+        return _coerce_list(name, variable, raw)
+    try:
+        if "int" in kind:
+            return int(raw)
+        if "float" in kind:
+            return float(raw)
+    except ValueError:
+        raise ValueError(f"{variable}: expected a number, got {raw!r}") from None
     return raw
+
+
+def _coerce_list(name: str, variable: str, raw: str) -> list[str]:
+    """A list from one variable: a JSON array, or one item per line.
+
+    Regular expressions contain commas (``{0,8}``), so only ``keywords`` may
+    also be given as a comma-separated line.
+    """
+    text = raw.strip()
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{variable}: not a valid JSON array ({error})") from None
+        if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+            raise ValueError(f"{variable}: expected a JSON array of strings")
+        return items
+    if "\n" in text or name != "keywords":
+        return [line.strip() for line in text.splitlines() if line.strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]

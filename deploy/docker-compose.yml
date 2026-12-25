@@ -9,7 +9,11 @@ services:
     restart: unless-stopped
     env_file: xiaobrain.env
     ports:
-      - "8080:8080"
+      # Loopback only: the admin page speaks plain HTTP, so it must not be
+      # reachable from the internet. Open it through an SSH tunnel:
+      #   ssh -L 8080:127.0.0.1:8080 your-server
+      # then browse to http://localhost:8080/
+      - "127.0.0.1:8080:8080"
     volumes:
       - xiaobrain-data:/data
 

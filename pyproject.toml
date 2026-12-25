@@ -23,6 +23,9 @@ dependencies = [
     "anthropic>=2.25.0",
     "openai>=3.76.1",
     "pypdf>=7.4.2",
+    "tzdata>=2026.6",
+    "pydantic>=2.14.4",
+    "yarl>=1.25.1",
 ]
 license = {text = "MIT"}
 dynamic = ["version", "optional-dependencies"]

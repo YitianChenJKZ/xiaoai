@@ -1,8 +1,9 @@
 # Example for Fly.io: one small always-on machine with a 1 GB volume.
-#   fly launch --no-deploy --copy-config --config deploy/fly.toml
+# Run from the repository root, where this file lives:
+#   fly launch --no-deploy --copy-config
 #   fly volumes create xiaobrain_data --size 1
 #   fly secrets set ANTHROPIC_API_KEY=... XIAOBRAIN_MI_TOKEN=... XIAOBRAIN_ADMIN_TOKEN=...
-#   fly deploy --config deploy/fly.toml
+#   fly deploy
 app = "xiaobrain-change-me"
 primary_region = "hkg"
 
