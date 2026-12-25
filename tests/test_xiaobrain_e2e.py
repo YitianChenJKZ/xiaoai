@@ -27,10 +27,11 @@ from unittest.mock import patch
 
 import aiohttp
 import aiohttp.web
+from aiohttp import web
 import miservice
 
 from fakes.llm import FakeAnthropic, FakeOpenAI
-from fakes.micloud import FakeMiCloud
+from fakes.micloud import PROFILE, FakeMiCloud
 
 from xiaobrain import cli
 from xiaobrain.brain import Brain
@@ -39,6 +40,9 @@ from xiaobrain.config import Settings
 from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
 from xiaobrain.speaker.xiaomi import (
+    RENEW_EVERY,
+    KeepingTokenStore,
+    LoginRejected,
     SpeakerError,
     XiaomiSpeaker,
     bootstrap_token,
@@ -81,6 +85,36 @@ def user_texts(body: dict) -> list[str]:
     return [m["content"] for m in items if m["role"] == "user"]
 
 
+def break_network(speaker):
+    """Make every request of this speaker fail to connect until restored."""
+    session = speaker.session
+    working = session._request
+    state = {"down": True}
+
+    async def flaky(method, url, **kwargs):
+        if state["down"]:
+            raise aiohttp.ClientConnectionError("network unreachable")
+        return await working(method, url, **kwargs)
+
+    session._request = flaky
+    return lambda: state.update(down=False)
+
+
+def script_history(cloud, *answers):
+    """Let the conversation API give these answers first, then work normally."""
+    key = ("GET", PROFILE, "/device_profile/v2/conversation")
+    real = cloud._routes[key]
+    pending = list(answers)
+
+    async def scripted(request):
+        if pending:
+            return pending.pop(0)
+        return await real(request)
+
+    cloud._routes[key] = scripted
+    return pending
+
+
 class Household:
     """One run of the service against the fake cloud, as `xiaobrain run` wires it."""
 
@@ -101,7 +135,7 @@ class Household:
         self.llm = get_llm(self.settings)
         self.brain = Brain(self.settings, self.store, self.llm)
         self.speaker = XiaomiSpeaker(self.settings, session=cloud.session())
-        self.speaker.backoff = 0.05
+        self.speaker.backoff = 0.01
         self.speaker.pace = 0.01
         self.engine = Engine(self.settings, self.store, self.brain, self.speaker)
         self.task: asyncio.Task | None = None
@@ -330,47 +364,119 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("login-failed", [kind for kind, _ in self.cloud.events])
         self.assertEqual(self.cloud.password_logins, 1)
 
-    async def test_a_network_blip_is_not_a_login_problem(self):
+    async def test_a_network_outage_is_not_a_login_problem(self):
         server = await self.model_server(FakeAnthropic)
         home = Household(self, self.cloud, server, "claude", self.data)
         await home.start()
-        session = home.speaker.session
-        working = session._request
-        down = True
-
-        async def flaky(method, url, **kwargs):
-            if down:
-                raise aiohttp.ClientConnectionError("network unreachable")
-            return await working(method, url, **kwargs)
-
-        session._request = flaky
-        await home.until(lambda: home.speaker._failures >= 3, "failed polls")
+        await home.speaker.login()  # both services, so the wake-up needs none
+        token_file = self.data / "mi.token"
+        before = json.loads(token_file.read_text())
+        logins = len(self.cloud.login_device_ids)
+        restore = break_network(home.speaker)
+        await home.until(lambda: home.speaker._failures >= 4, "failed polls")
+        # Nothing was thrown away and nobody was asked to log in again.
+        self.assertEqual(json.loads(token_file.read_text()), before)
+        in_memory = json.loads(json.dumps(home.speaker.account.token))
+        self.assertEqual(in_memory, before)
         self.assertEqual(home.speaker.account.needs_person, "")
-        self.assertNotIn("xiaobrain login", home.speaker.last_error)
-        down = False
+        self.assertEqual(home.speaker.last_error, "network unreachable")
+        self.assertEqual(home.speaker.describe()["last_error"], "network unreachable")
+        restore()
         await home.say_to_speaker("给我讲个笑话")
         self.assertIn("八进制", self.cloud.spoken[-1])
         self.assertEqual(home.speaker.last_error, "")
-        self.assertEqual(self.cloud.password_logins, 1)
+        self.assertEqual(len(self.cloud.login_device_ids), logins)
+
+    async def test_odd_answers_do_not_cost_a_host_its_only_token(self):
+        # A host that cannot renew: no password there, and Xiaomi refuses the
+        # saved login from its network. Its service tokens still work.
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()  # as `xiaobrain login` does: both services
+        await laptop.stop()
+        self.cloud.expire_pass_tokens()
+        host = Household(
+            self, self.cloud, server, "claude", self.data, account="", password=""
+        )
+        await host.start()
+        token_file = self.data / "mi.token"
+        blips = {
+            "one 403": [web.Response(status=403, text="Forbidden")],
+            "a web page": [
+                web.Response(text="<html>busy</html>", content_type="text/html")
+            ],
+            "two 502": [web.Response(status=502), web.Response(status=502)],
+        }
+        for label, answers in blips.items():
+            with self.subTest(label):
+                pending = script_history(self.cloud, *answers)
+                await host.until(lambda: not pending, "the odd answers")
+                said = len(self.cloud.spoken)
+                await host.say_to_speaker("给我讲个笑话")
+                self.assertEqual(len(self.cloud.spoken), said + 1)
+                self.assertIn("micoapi", json.loads(token_file.read_text()))
+        # The refused renewal is reported even though hearing still works.
+        self.assertIn("has expired", host.speaker.describe()["last_error"])
+        self.assertNotIn("login-failed", [kind for kind, _ in self.cloud.events])
+
+    async def test_a_refused_login_is_not_retried_after_our_own_writes(self):
+        # The password stops being accepted; later both service tokens expire
+        # while an answer is being spoken (say, then wake-up).
+        server = await self.model_server(FakeAnthropic)
+        home = Household(self, self.cloud, server, "claude", self.data, continuous=True)
+        await home.start()
+        await home.speaker.login()
+        self.cloud.password = "changed-elsewhere"
+        self.cloud.expire_pass_tokens()
+        self.cloud.expire_service_tokens()
+        self.cloud.hear("给我讲个笑话")
+        await home.until(
+            lambda: "rejected the account or password" in home.speaker.last_error,
+            "the refusal to be reported",
+        )
+        await home.engine.idle()
+        await asyncio.sleep(0.3)  # several more listening cycles
+        failed = [kind for kind, _ in self.cloud.events].count("login-failed")
+        self.assertEqual(failed, 1)
+
+    async def test_a_new_token_file_is_picked_up_without_a_restart(self):
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text((self.data / "mi.token").read_text())
+        host = Household(
+            self, self.cloud, server, "claude", host_data, account="", password=""
+        )
+        await host.start()
+        # The login dies completely; the status says what to do.
+        self.cloud.expire_service_tokens()
+        self.cloud.expire_pass_tokens()
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        # At home: log in again (same device identity), copy the file over.
+        fresh = XiaomiSpeaker(laptop.settings, session=self.cloud.session())
+        await fresh.connect()
+        self.assertTrue(await fresh.login())
+        host_token.write_text((self.data / "mi.token").read_text())
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertEqual(host.speaker.describe()["last_error"], "")
 
     async def test_after_a_long_gap_old_questions_are_not_answered(self):
         server = await self.model_server(FakeAnthropic)
         home = Household(self, self.cloud, server, "claude", self.data)
         home.speaker.stale_after = 0.2
         await home.start()
-        session = home.speaker.session
-        working = session._request
-        down = True
-
-        async def flaky(method, url, **kwargs):
-            if down:
-                raise aiohttp.ClientConnectionError("network unreachable")
-            return await working(method, url, **kwargs)
-
-        session._request = flaky
+        restore = break_network(home.speaker)
         self.cloud.hear("这是断网的时候说的")
         await asyncio.sleep(0.4)
-        down = False
+        restore()
         polls = len(self.cloud.events)
         await home.until(lambda: len(self.cloud.events) > polls + 3, "polling again")
         self.assertEqual(server.requests, [])
@@ -721,6 +827,30 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(cloud.login_device_ids)), 1)
         self.assertNotIn("login-failed", [kind for kind, _ in cloud.events])
 
+    async def test_an_unreachable_xiaomi_is_not_called_an_expired_login(self):
+        cloud = self.cloud
+        owner = (cloud.username, cloud.password)
+        with contextlib.redirect_stdout(io.StringIO()):
+            await cli.cmd_login(
+                self.settings(account=owner[0], password=owner[1]), export=False
+            )
+        token_file = Path(self.tmp.name) / "mi.token"
+        saved = token_file.read_text()
+
+        def offline(settings, interactive=False):
+            speaker = XiaomiSpeaker(settings, session=cloud.session())
+            break_network(speaker)
+            return speaker
+
+        with (
+            patch("xiaobrain.cli.make_speaker", offline),
+            patch("xiaobrain.cli._ask_credentials") as asked,
+            self.assertRaisesRegex(SpeakerError, "Could not reach Xiaomi"),
+        ):
+            await cli.cmd_login(self.settings(), export=False)
+        asked.assert_not_called()
+        self.assertEqual(token_file.read_text(), saved)
+
     async def test_no_verification_code_is_requested_unattended(self):
         calls = []
 
@@ -756,6 +886,89 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(SpeakerError, "wants a verification code"):
                 await speaker.start()
             self.assertEqual(len(calls), 2)
+
+
+class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
+    """How long the listener waits, with the values a real deployment uses."""
+
+    async def asyncSetUp(self) -> None:
+        isolate(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cloud = FakeMiCloud()
+        await self.cloud.start()
+        self.addAsyncCleanup(self.cloud.stop)
+        self.settings = Settings(
+            account=self.cloud.username,
+            password=self.cloud.password,
+            data_dir=self.tmp.name,
+        )
+        self.speaker = XiaomiSpeaker(self.settings, session=self.cloud.session())
+        await self.speaker.start()
+        self.sleeps: list[float] = []
+
+        async def record(seconds):
+            self.sleeps.append(seconds)
+
+        patcher = patch("xiaobrain.speaker.xiaomi.asyncio.sleep", record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_waits_for_each_kind_of_failure(self):
+        speaker, cloud = self.speaker, self.cloud
+        logins = len(cloud.login_device_ids)
+        # A network that is down: short, growing waits, capped at 15 s, and no
+        # login attempt, because nothing says the login is bad.
+        for _ in range(6):
+            await speaker._recover(aiohttp.ClientConnectionError("down"))
+        self.assertEqual(self.sleeps, [2.0, 4.0, 8.0, 15.0, 15.0, 15.0])
+        self.assertEqual(len(cloud.login_device_ids), logins)
+        # During a long outage a renewal is tried now and then.
+        speaker._failures = RENEW_EVERY - 1
+        await speaker._recover(aiohttp.ClientConnectionError("down"))
+        self.assertEqual(len(cloud.login_device_ids), logins + 1)
+
+        # A refused token: renewed at once, no wait, once per run of failures.
+        speaker._failures, speaker._renew_tried = 0, False
+        self.sleeps.clear()
+        await speaker._recover(LoginRejected("HTTP 401"))
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(cloud.login_device_ids), logins + 2)
+        await speaker._recover(LoginRejected("HTTP 401"))
+        self.assertEqual(self.sleeps, [4.0])
+        self.assertEqual(len(cloud.login_device_ids), logins + 2)
+
+        # A login only a person can fix: a calm minute, and Xiaomi is not asked.
+        cloud.password = "changed-elsewhere"
+        cloud.expire_pass_tokens()
+        speaker._failures, speaker._renew_tried = 0, False
+        self.sleeps.clear()
+        events = len(cloud.events)
+        for _ in range(3):
+            await speaker._recover(LoginRejected("HTTP 401"))
+        self.assertEqual(self.sleeps, [60.0, 60.0, 60.0])
+        self.assertIn("rejected the account or password", speaker.last_error)
+        kinds = [kind for kind, _ in cloud.events[events:]]
+        self.assertEqual(kinds, ["login-failed"])
+
+    async def test_token_survives_a_place_it_cannot_be_replaced(self):
+        store = KeepingTokenStore(str(Path(self.tmp.name) / "mi.token"))
+        token = {"deviceId": "D", "userId": 1, "passToken": "P", "micoapi": ["s", "t"]}
+        with patch("xiaobrain.speaker.xiaomi.os.replace", side_effect=OSError("busy")):
+            await store.save_token(token)  # a file mounted by itself
+        self.assertEqual(await store.load_token(), token)
+        with (
+            patch("xiaobrain.speaker.xiaomi.os.open", side_effect=OSError("read-only")),
+            self.assertLogs("xiaobrain.speaker", "WARNING") as logged,
+        ):
+            await store.save_token({**token, "micoapi": ["s", "new"]})
+            await store.save_token({**token, "micoapi": ["s", "newer"]})
+        self.assertEqual(len(logged.records), 1)  # said once, not every time
+        # A hand-made file without an identity gives none to protect.
+        Path(store.token_path).write_text(json.dumps({"micoapi": ["s", "stale"]}))
+        store.rejected = "micoapi"
+        await store.save_token()
+        self.assertFalse(Path(store.token_path).exists())
 
 
 class CheckCommand(unittest.IsolatedAsyncioTestCase):

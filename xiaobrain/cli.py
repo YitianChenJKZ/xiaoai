@@ -173,9 +173,9 @@ async def cmd_login(settings: Settings, export: bool) -> None:
     try:
         await speaker.connect()
         logged_in = await speaker.login()
-        if not logged_in and saved and not configured:
-            # The saved login is no longer accepted. Start over with the
-            # password; the saved device identity is kept.
+        if not logged_in and speaker.account.needs_person and saved and not configured:
+            # Xiaomi refused the saved login (a network problem would not get
+            # here). Start over with the password; the device identity is kept.
             print("The saved Xiaomi login has expired; please log in again.")
             speaker.use_credentials(*_ask_credentials())
             logged_in = await speaker.login()
