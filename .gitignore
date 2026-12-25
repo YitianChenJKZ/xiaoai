@@ -139,3 +139,8 @@ config/
 nohup.out
 xiao_config.yaml
 .DS_Store
+
+# xiaobrain
+xiaobrain-data/
+xiaobrain.yaml
+deploy/xiaobrain.env

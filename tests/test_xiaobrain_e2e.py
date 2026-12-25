@@ -1,0 +1,479 @@
+"""The whole system against stand-ins for the Xiaomi cloud and the model APIs.
+
+Everything under test is the real code: the unpatched ``miservice`` client, the
+speaker gateway, the engine, the brain, the SQLite store, and the official
+Anthropic / OpenAI SDKs talking HTTP to local servers. Only the two remote ends
+are simulated: ``FakeMiCloud`` plays the Xiaomi account with its speaker, and
+``FakeAnthropic`` / ``FakeOpenAI`` play the model providers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import aiohttp
+
+from fakes.llm import FakeAnthropic, FakeOpenAI
+from fakes.micloud import FakeMiCloud
+
+from xiaobrain import cli
+from xiaobrain.brain import Brain
+from xiaobrain.config import Settings
+from xiaobrain.engine import Engine
+from xiaobrain.llm import get_llm
+from xiaobrain.speaker.xiaomi import XiaomiSpeaker, bootstrap_token, export_token
+from xiaobrain.store import Store
+
+MEMORY_UPDATE = {
+    "summary": "主人让记住下周五看牙医，还聊了笑话。",
+    "add": ["主人 2027 年 1 月 1 日上午要去看牙医"],
+    "update": [],
+    "remove": [],
+}
+
+
+def is_extraction(body: dict) -> bool:
+    """Memory distillation asks for a JSON schema; spoken replies do not."""
+    return bool((body.get("output_config") or {}).get("format") or body.get("text"))
+
+
+def system_text(body: dict) -> str:
+    if "instructions" in body:  # OpenAI
+        return body["instructions"]
+    return "\n".join(block["text"] for block in body["system"])
+
+
+def user_texts(body: dict) -> list[str]:
+    items = body.get("messages") or body.get("input")
+    return [m["content"] for m in items if m["role"] == "user"]
+
+
+class Household:
+    """One run of the service against the fake cloud, as `xiaobrain run` wires it."""
+
+    def __init__(self, test, cloud, llm_server, provider, data_dir, **options):
+        self.cloud = cloud
+        defaults = {
+            "account": cloud.username,
+            "password": cloud.password,
+            "provider": provider,
+            "api_key": "test-key",
+            "api_base": llm_server.base_url,
+            "data_dir": str(data_dir),
+            "timezone": "Asia/Shanghai",
+            "poll_interval": 0.02,
+        }
+        self.settings = Settings(**{**defaults, **options})
+        self.store = Store(
+            self.settings.db_path, self.settings.data_path / "transcripts"
+        )
+        self.llm = get_llm(self.settings)
+        self.brain = Brain(self.settings, self.store, self.llm)
+        self.speaker = XiaomiSpeaker(self.settings, session=cloud.session())
+        self.speaker.backoff = 0.05
+        self.speaker.pace = 0.01
+        self.engine = Engine(self.settings, self.store, self.brain, self.speaker)
+        self.task: asyncio.Task | None = None
+        test.addAsyncCleanup(self.stop)
+
+    async def start(self) -> None:
+        self.task = asyncio.create_task(self.engine.run())
+        await self.until(lambda: self.speaker.last_poll_ms, "the first poll")
+
+    async def stop(self) -> None:
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+            await self.llm.close()
+            self.store.close()
+
+    async def until(self, condition, what: str, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if self.task and self.task.done():
+                self.task.result()
+            if time.monotonic() > deadline:
+                raise AssertionError(f"timed out waiting for {what}")
+            await asyncio.sleep(0.01)
+
+    async def say_to_speaker(self, query: str, answer: str = "小爱自己的回答") -> None:
+        """A person speaks; wait until the service has dealt with it."""
+        heard = len(self.store.recent_utterances(500))
+        self.cloud.hear(query, answer)
+        await self.until(
+            lambda: len(self.store.recent_utterances(500)) > heard, f"hearing {query!r}"
+        )
+        await self.engine.idle()
+
+
+class EndToEnd(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name) / "data"
+        self.cloud = FakeMiCloud()
+        await self.cloud.start()
+        self.addAsyncCleanup(self.cloud.stop)
+
+    async def model_server(self, kind):
+        server = kind()
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+
+        def reply(body, headers):
+            if is_extraction(body):
+                return json.dumps(MEMORY_UPDATE, ensure_ascii=False)
+            question = user_texts(body)[-1]
+            if "牙医" in question and "看牙医" in system_text(body):
+                return "你一月一日上午要去看牙医。"
+            if "笑话" in question:
+                return "好的。为什么程序员分不清万圣节和圣诞节？因为八进制的三十一等于十进制的二十五！"
+            if "垃圾" in question:
+                return "垃圾车周二和周五早上七点来。"
+            return "我记下了。"
+
+        server.reply = reply
+        return server
+
+    async def conversation(self, provider: str, kind) -> None:
+        server = await self.model_server(kind)
+        cloud = self.cloud
+        cloud.hear("这句话是服务启动之前说的")
+        home = Household(self, cloud, server, provider, self.data)
+        home.store.put_document("家庭备忘.md", "垃圾车每周二和周五早上七点来。", 10_000)
+        await home.start()
+
+        # 1. Logged in with the password once, found the only speaker by itself.
+        self.assertEqual(cloud.password_logins, 1)
+        self.assertEqual(home.speaker.describe()["hardware"], "LX06")
+        self.assertEqual(home.speaker.device_id, "fake-device-id")
+        # What was said before the service started is not answered.
+        self.assertEqual(server.requests, [])
+
+        # 2. A question: the built-in answer is cut off, the model's is spoken,
+        #    and the microphone is re-opened for a follow-up.
+        cloud.native_seconds = 30.0
+        await home.say_to_speaker("给我讲个笑话")
+        self.assertEqual(
+            "".join(cloud.spoken),
+            "好的。为什么程序员分不清万圣节和圣诞节？因为八进制的三十一等于十进制的二十五！",
+        )
+        kinds = [kind for kind, _ in cloud.events]
+        heard_at = len(kinds) - 1 - kinds[::-1].index("heard")
+        pause_at, tts_at = kinds.index("pause"), kinds.index("tts")
+        self.assertLess(pause_at, tts_at)
+        self.assertEqual(cloud.actions[-1]["in"], ["小爱同学", 0])
+        self.assertEqual((cloud.actions[-1]["siid"], cloud.actions[-1]["aiid"]), (5, 5))
+        self.assertGreater(heard_at, tts_at)  # the wake-up is heard as "小爱同学"...
+        await home.until(
+            lambda: home.store.recent_utterances()[-1]["route"] == "ignore",
+            "the wake word to be ignored",
+        )
+        self.assertEqual(len(server.requests), 1)  # ...and not sent to the model
+
+        body = server.requests[0].body
+        self.assertEqual(body["model"], home.settings.model)
+        self.assertIn("垃圾车每周二和周五早上七点来", system_text(body))
+        self.assertRegex(
+            user_texts(body)[0], r"^\[\d{4}-\d\d-\d\d \d\d:\d\d \w+\] 给我讲个笑话$"
+        )
+
+        # 3. A device command stays with the built-in assistant.
+        spoken = len(cloud.spoken)
+        await home.say_to_speaker("打开客厅的灯", "好的，灯已打开")
+        self.assertEqual(len(cloud.spoken), spoken)
+        self.assertEqual(len(server.requests), 1)
+
+        # 4. Uploaded context is used, and the follow-up carries the history.
+        await home.say_to_speaker("垃圾车什么时候来")
+        self.assertEqual(cloud.spoken[-1], "垃圾车周二和周五早上七点来。")
+        self.assertEqual(len(user_texts(server.requests[-1].body)), 2)
+        await home.say_to_speaker("记住我下周五上午要去看牙医")
+
+        # 5. The service token expires: it is renewed without the password.
+        cloud.expire_service_tokens()
+        await home.say_to_speaker("再讲个笑话")
+        self.assertEqual(cloud.password_logins, 1)
+        self.assertGreaterEqual(cloud.passtoken_logins, 1)
+        self.assertIn("八进制", cloud.spoken[-1])
+
+        # 6. The conversation ends; it is distilled into long-term memory.
+        self.assertEqual(await home.brain.consolidate_due(force=True), 1)
+        self.assertEqual([m.text for m in home.store.memories()], MEMORY_UPDATE["add"])
+        extraction = next(r.body for r in server.requests if is_extraction(r.body))
+        self.assertIn(
+            "记住我下周五上午要去看牙医", json.dumps(extraction, ensure_ascii=False)
+        )
+        self.assertIn("看牙医", (self.data / "memory.md").read_text())
+        transcript = next((self.data / "transcripts").glob("*.md")).read_text()
+        self.assertIn("**Person**: 给我讲个笑话", transcript)
+        await home.stop()
+
+        # 7. Restart, as a cloud host would after a deploy: same data directory.
+        logins = cloud.password_logins
+        again = Household(self, cloud, server, provider, self.data, password="")
+        await again.start()
+        self.assertEqual(cloud.password_logins, logins)  # the saved token was enough
+        asked = len(server.requests)
+        await again.say_to_speaker("我什么时候看牙医来着")
+        self.assertEqual(cloud.spoken[-1], "你一月一日上午要去看牙医。")
+        body = server.requests[asked].body
+        self.assertIn("主人 2027 年 1 月 1 日上午要去看牙医", system_text(body))
+        self.assertIn("主人让记住下周五看牙医", system_text(body))
+        self.assertEqual(len(user_texts(body)), 1)  # a new conversation
+        turns = again.store.recent_turns(100)
+        self.assertEqual(len({t.session_id for t in turns}), 2)
+        self.assertEqual(sum(t.role == "user" for t in turns), 5)
+
+    async def test_claude_household(self):
+        await self.conversation("claude", FakeAnthropic)
+
+    async def test_openai_household(self):
+        await self.conversation("openai", FakeOpenAI)
+
+    async def test_talking_over_the_answer(self):
+        server = await self.model_server(FakeAnthropic)
+        long_answer = "第一句话说完了。" + "这是很长的一段话。" * 40
+        server.reply = lambda body, headers: (
+            "好，换一个。" if len(user_texts(body)) > 1 else long_answer
+        )
+        self.cloud.seconds_per_char = 0.004
+        home = Household(
+            self, self.cloud, server, "claude", self.data, continuous=False
+        )
+        await home.start()
+        self.cloud.hear("讲个长故事")
+        await home.until(lambda: self.cloud.spoken, "the answer to start")
+        await asyncio.sleep(0.05)
+        await home.say_to_speaker("换一个话题")
+        turns = home.store.recent_turns()
+        self.assertEqual(
+            [t.role for t in turns], ["user", "assistant", "user", "assistant"]
+        )
+        self.assertTrue(turns[1].meta["interrupted"])
+        self.assertLess(len(turns[1].text), len(long_answer))
+        self.assertEqual(self.cloud.spoken[-1], "好，换一个。")
+        second = server.requests[1].body
+        self.assertTrue(second["messages"][1]["content"].endswith("[interrupted]"))
+
+    async def test_cloud_host_starts_from_an_exported_token(self):
+        # On a personal computer: log in once and export the token.
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        secret = export_token(laptop.settings.token_path)
+        await laptop.stop()
+
+        # On the cloud host: no password, no terminal, only the secret.
+        host_data = Path(self.tmp.name) / "host"
+        self.assertTrue(bootstrap_token(host_data / "mi.token", secret))
+        host = Household(
+            self, self.cloud, server, "claude", host_data, account="", password=""
+        )
+        await host.start()
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertEqual(self.cloud.password_logins, 1)
+
+        # Even when the passToken dies too, the token file is kept and the
+        # status says what to do instead of the process dying.
+        self.cloud.expire_service_tokens()
+        self.cloud.expire_pass_tokens()
+        self.cloud.hear("还在吗")
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        self.assertTrue((host_data / "mi.token").exists())
+        self.assertFalse(host.task.done())
+
+    async def test_two_speakers_need_a_choice(self):
+        self.cloud.add_speaker(name="卧室的小爱", hardware="L05C")
+        server = await self.model_server(FakeAnthropic)
+        home = Household(self, self.cloud, server, "claude", self.data)
+        home.task = asyncio.create_task(home.engine.run())
+        await home.until(
+            lambda: home.engine.state == "waiting for speaker", "the error"
+        )
+        self.assertIn("卧室的小爱", home.engine.last_error)
+        await home.stop()
+
+        bedroom = Household(
+            self, self.cloud, server, "claude", self.data, device_name="卧室"
+        )
+        await bedroom.start()
+        self.assertEqual(bedroom.speaker.hardware, "L05C")
+        self.cloud.speakers[1].hear("给我讲个笑话")
+        await bedroom.until(lambda: self.cloud.speakers[1].spoken, "the bedroom answer")
+        await bedroom.engine.idle()
+        # This model is spoken to through a MIoT action, not the ubus call.
+        say_actions = [
+            a for a in self.cloud.actions if (a["siid"], a["aiid"]) == (5, 3)
+        ]
+        self.assertTrue(say_actions)
+        self.assertEqual(self.cloud.speakers[0].spoken, [])
+
+
+class RunCommand(unittest.IsolatedAsyncioTestCase):
+    """`xiaobrain run` as wired in the CLI, managed through its admin API."""
+
+    async def test_service_with_admin_api(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cloud = FakeMiCloud()
+        await cloud.start()
+        self.addAsyncCleanup(cloud.stop)
+        server = FakeAnthropic(
+            reply=lambda body, headers: (
+                "周二和周五早上七点。"
+                if "垃圾车每周二" in system_text(body)
+                else "我不知道。"
+            )
+        )
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        settings = Settings(
+            account=cloud.username,
+            password=cloud.password,
+            api_key="test-key",
+            api_base=server.base_url,
+            data_dir=tmp.name,
+            poll_interval=0.02,
+            admin_port=port,
+            admin_token="s3cret",
+        )
+
+        def speaker(settings):
+            speaker = XiaomiSpeaker(settings, session=cloud.session())
+            speaker.pace = 0.01
+            return speaker
+
+        # Patched for the whole test: the task calls it after this line returns.
+        patcher = patch("xiaobrain.cli.make_speaker", speaker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        task = asyncio.create_task(cli.cmd_run(settings))
+        self.addAsyncCleanup(asyncio.gather, task, return_exceptions=True)
+        self.addCleanup(task.cancel)
+
+        base = f"http://127.0.0.1:{port}"
+        auth = {"Authorization": "Bearer s3cret"}
+
+        async def eventually(check, what):
+            for _ in range(500):
+                if task.done():
+                    task.result()
+                if await check():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        async with aiohttp.ClientSession() as http:
+
+            async def status():
+                try:
+                    async with http.get(f"{base}/api/status", headers=auth) as r:
+                        return (await r.json()) if r.status == 200 else {}
+                except aiohttp.ClientError:
+                    return {}
+
+            async def listening():
+                return ((await status()).get("engine") or {}).get(
+                    "state"
+                ) == "listening"
+
+            await eventually(listening, "the service to listen")
+            async with http.get(f"{base}/healthz") as r:
+                self.assertEqual((r.status, await r.json()), (200, {"ok": True}))
+            async with http.get(f"{base}/api/status") as r:
+                self.assertEqual(r.status, 401)
+
+            async def last_turn():
+                async with http.get(f"{base}/api/turns", headers=auth) as r:
+                    turns = (await r.json())["turns"]
+                return turns[-1] if turns else {}
+
+            async def answered(text):
+                turn = await last_turn()
+                return turn.get("text") == text and not turn.get("interrupted")
+
+            # Before the upload the model has nothing to go on.
+            cloud.hear("垃圾车什么时候来")
+            await eventually(lambda: answered("我不知道。"), "the first answer")
+            self.assertEqual(cloud.spoken[-1], "我不知道。")
+
+            upload = {"name": "家庭备忘", "text": "垃圾车每周二和周五早上七点来。"}
+            async with http.post(
+                f"{base}/api/documents", headers=auth, json=upload
+            ) as r:
+                self.assertEqual(r.status, 200, await r.text())
+            said = len(cloud.spoken)
+            cloud.hear("那垃圾车到底什么时候来")
+            # The answer is logged once it has been spoken to the end.
+            await eventually(
+                lambda: answered("周二和周五早上七点。"), "the second answer"
+            )
+            self.assertEqual(cloud.spoken[said:], ["周二和周五早上七点。"])
+
+            async with http.post(
+                f"{base}/api/say", headers=auth, json={"text": "测试一下"}
+            ) as r:
+                self.assertEqual(r.status, 200, await r.text())
+            self.assertEqual(cloud.spoken[-1], "测试一下")
+
+            now = await status()
+            self.assertEqual(now["speaker"]["speaker"], "小爱音箱Pro")
+            self.assertEqual(now["engine"]["answered"], 2)
+            self.assertEqual(now["stats"]["documents"], 1)
+
+        # A host stopping the service (SIGTERM cancels the task) shuts down cleanly.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertTrue((Path(tmp.name) / "mi.token").exists())
+
+
+class CommandLine(unittest.IsolatedAsyncioTestCase):
+    async def test_ask_and_log_through_the_real_entry_point(self):
+        async with FakeAnthropic(reply="我是 Claude，很高兴认识你。") as server:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {
+                    **os.environ,
+                    "XIAOBRAIN_DATA_DIR": tmp,
+                    "XIAOBRAIN_API_BASE": server.base_url,
+                    "XIAOBRAIN_API_KEY": "test-key",
+                }
+
+                def run(*args):
+                    return subprocess.run(
+                        [sys.executable, "-m", "xiaobrain", *args],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+
+                asked = await asyncio.to_thread(run, "ask", "你是谁")
+                self.assertEqual(asked.returncode, 0, asked.stderr)
+                self.assertEqual(asked.stdout.strip(), "我是 Claude，很高兴认识你。")
+                log = await asyncio.to_thread(run, "log")
+                self.assertIn("Person: 你是谁", log.stdout)
+                self.assertIn("Claude: 我是 Claude，很高兴认识你。", log.stdout)
+                self.assertEqual(server.requests[0].body["model"], "claude-opus-5-6")
+
+
+if __name__ == "__main__":
+    unittest.main()

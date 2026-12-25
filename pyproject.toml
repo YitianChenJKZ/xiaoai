@@ -20,6 +20,8 @@ dependencies = [
     "tetos>=0.4.3",
     "pyyaml>=6.0.3",
     "lingua-language-detector>=2.2.0",
+    "anthropic>=2.25.0",
+    "openai>=3.76.1",
 ]
 license = {text = "MIT"}
 dynamic = ["version", "optional-dependencies"]
@@ -29,6 +31,7 @@ Homepage = "https://github.com/yihong0618/xiaogpt"
 
 [project.scripts]
 xiaogpt = "xiaogpt.cli:main"
+xiaobrain = "xiaobrain.cli:main"
 
 [dependency-groups]
 dev = ["black>=26.10.0"]
@@ -40,7 +43,7 @@ plugins = ["pdm-autoexport"]
 source = "scm"
 
 [tool.pdm.build]
-includes = ["xiaogpt/"]
+includes = ["xiaogpt/", "xiaobrain/"]
 source-includes = ["pdm.lock"]
 locked = true
 

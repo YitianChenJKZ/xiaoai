@@ -1,0 +1,251 @@
+"""The brain: answers a question with context and memory, and keeps both up to date."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import AsyncIterator
+
+from pydantic import BaseModel, Field
+
+from xiaobrain.config import Settings
+from xiaobrain.llm.base import LLM, ChatMessage, LLMError, SystemBlock
+from xiaobrain.prompt import (
+    build_messages,
+    build_system,
+    get_timezone,
+    render_user,
+)
+from xiaobrain.store import Session, Store, export_memory_markdown, now_ms
+from xiaobrain.text import speech_chunks
+
+log = logging.getLogger("xiaobrain.brain")
+
+CONSOLIDATE_SYSTEM = """\
+You maintain the long-term memory of a voice assistant that lives in a home \
+smart speaker. After each conversation you decide what is worth carrying into \
+future conversations, which may be days or months later.
+
+Save things that will still matter later: who lives in the home and what they \
+are called, preferences and dislikes, routines, health or dietary needs they \
+mentioned, ongoing projects and plans, commitments with their dates, and \
+anything someone explicitly asked the assistant to remember. Turn relative \
+dates ("next Friday") into absolute ones using the time tags in the transcript.
+
+Leave out one-off questions and the general knowledge given in reply, small \
+talk, anything memory already holds, and your own guesses. The transcript comes \
+from speech recognition, so skip fragments that are too garbled to trust.
+
+Write each memory as one self-contained sentence in the language the household \
+speaks, so it makes sense without the conversation. Prefer updating an existing \
+memory over adding a near-duplicate. Remove a memory when the conversation \
+shows it is wrong or out of date, or when someone asked to forget it.
+
+Also write a summary of one or two sentences saying what this conversation was \
+about, in the household's language. It is shown to the assistant later as a \
+reminder of recent conversations.\
+"""
+
+
+class MemoryEdit(BaseModel):
+    id: int = Field(description="Id of the existing memory to rewrite")
+    text: str = Field(description="The full replacement sentence")
+
+
+class MemoryUpdate(BaseModel):
+    """What one finished conversation changes in long-term memory."""
+
+    summary: str = Field(description="One or two sentences about the conversation")
+    add: list[str] = Field(description="New memories; empty when nothing is new")
+    update: list[MemoryEdit] = Field(description="Existing memories to rewrite")
+    remove: list[int] = Field(description="Ids of memories to delete")
+
+
+class Brain:
+    def __init__(self, settings: Settings, store: Store, llm: LLM) -> None:
+        self.settings = settings
+        self.store = store
+        self.llm = llm
+        self.tz = get_timezone(settings)
+        self._failed: dict[int, int] = {}
+
+    @property
+    def idle_ms(self) -> int:
+        return int(self.settings.session_idle_minutes * 60_000)
+
+    def begin(
+        self, query: str, ts_ms: int | None = None, source: str = "speaker"
+    ) -> PendingReply:
+        """Log the question and prepare the model request for it."""
+        ts_ms = now_ms() if ts_ms is None else ts_ms
+        session_id = self.store.open_session(ts_ms, self.idle_ms)
+        self.store.add_turn(
+            session_id,
+            "user",
+            query,
+            ts_ms,
+            {"source": source},
+            label="Person",
+            tz=self.tz,
+        )
+        remember = self.settings.memory_enabled
+        system = build_system(
+            self.settings,
+            self.store.documents(),
+            self.store.memories() if remember else [],
+            (
+                self.store.recent_summaries(self.settings.recent_summaries)
+                if remember
+                else []
+            ),
+        )
+        turns = self.store.session_turns(session_id, self.settings.history_messages)
+        return PendingReply(self, session_id, system, build_messages(turns, self.tz))
+
+    async def reply(
+        self, query: str, ts_ms: int | None = None, source: str = "speaker"
+    ) -> AsyncIterator[str]:
+        """Answer ``query`` as a stream of pieces, logging whatever was produced."""
+        pending = self.begin(query, ts_ms, source)
+        try:
+            async for piece in pending.pieces():
+                yield piece
+        finally:
+            pending.commit()
+
+    async def ask(self, query: str, source: str = "text") -> str:
+        return "".join([piece async for piece in self.reply(query, source=source)])
+
+    # --- long-term memory -----------------------------------------------
+    async def consolidate_due(self, force: bool = False) -> int:
+        """Distill every session that has gone quiet. Returns how many were done."""
+        cutoff = now_ms() + 1 if force else now_ms() - self.idle_ms
+        done = 0
+        for session in self.store.sessions_to_consolidate(cutoff):
+            if self._failed.get(session.id, 0) >= 3 and not force:
+                continue
+            try:
+                await self.consolidate(session)
+                done += 1
+            except LLMError as error:
+                self._failed[session.id] = self._failed.get(session.id, 0) + 1
+                log.warning("Could not distill session %s: %s", session.id, error)
+        return done
+
+    async def consolidate(self, session: Session) -> MemoryUpdate | None:
+        turns = self.store.session_turns(session.id)
+        if not turns or not self.settings.memory_enabled:
+            self.store.finish_session(session.id, "")
+            return None
+        existing = self.store.memories()
+        known = "\n".join(f"[{m.id}] {m.text}" for m in existing) or "(empty)"
+        lines = []
+        for turn in turns:
+            if turn.role == "user":
+                lines.append(f"Person: {render_user(turn.text, turn.ts_ms, self.tz)}")
+            else:
+                cut = " [interrupted]" if turn.meta.get("interrupted") else ""
+                lines.append(f"{self.settings.assistant_name}: {turn.text}{cut}")
+        prompt = (
+            f"<existing_memory>\n{known}\n</existing_memory>\n\n"
+            "<conversation>\n" + "\n".join(lines) + "\n</conversation>\n\n"
+            f"Memory currently holds {len(existing)} of at most "
+            f"{self.settings.max_memories} entries. If it is near the limit, "
+            "merge related entries with `update` and `remove` to make room."
+        )
+        update = await self.llm.extract(CONSOLIDATE_SYSTEM, prompt, MemoryUpdate)
+
+        valid = {m.id for m in existing}
+        texts = {m.text for m in existing}
+        for memory_id in update.remove:
+            if memory_id in valid:
+                self.store.remove_memory(memory_id)
+        for edit in update.update:
+            if edit.id in valid and edit.id not in update.remove and edit.text.strip():
+                self.store.update_memory(edit.id, edit.text)
+        for text in update.add:
+            text = text.strip()
+            if text and text not in texts:
+                self.store.add_memory(text, "auto", session.id)
+                texts.add(text)
+        self.store.finish_session(session.id, update.summary.strip())
+        self._failed.pop(session.id, None)
+        self._export()
+        log.info(
+            "Session %s distilled: +%d ~%d -%d memories",
+            session.id,
+            len(update.add),
+            len(update.update),
+            len(update.remove),
+        )
+        return update
+
+    async def maintain(self, interval: float = 30.0) -> None:
+        """Background loop that distills sessions once they go quiet."""
+        while True:
+            try:
+                await self.consolidate_due()
+            except Exception:  # keep the loop alive whatever a session contains
+                log.exception("Memory maintenance failed")
+            await asyncio.sleep(interval)
+
+    def _export(self) -> None:
+        if self.store.path == ":memory:":
+            return
+        path = self.settings.data_path / "memory.md"
+        path.write_text(export_memory_markdown(self.store.memories()), encoding="utf-8")
+
+
+class PendingReply:
+    """One answer in progress.
+
+    Producing the text and logging it are separate steps because the text is
+    usually generated faster than it is spoken: only the caller knows how much of
+    it a person actually heard before interrupting.
+    """
+
+    def __init__(
+        self,
+        brain: Brain,
+        session_id: int,
+        system: list[SystemBlock],
+        messages: list[ChatMessage],
+    ) -> None:
+        self.brain = brain
+        self.session_id = session_id
+        self.system = system
+        self.messages = messages
+        self.produced: list[str] = []
+        self.finished = False
+        self._committed = False
+
+    async def pieces(self) -> AsyncIterator[str]:
+        """The reply, regrouped into pieces that are ready to be spoken."""
+        llm = self.brain.llm
+        async for piece in speech_chunks(llm.stream(self.system, self.messages)):
+            self.produced.append(piece)
+            yield piece
+        self.finished = True
+
+    def commit(self, heard: str | None = None) -> None:
+        """Write the assistant turn once. ``heard`` is what was actually spoken."""
+        if self._committed:
+            return
+        self._committed = True
+        produced = "".join(self.produced).strip()
+        text = produced if heard is None else heard.strip()
+        if not text:
+            return
+        brain = self.brain
+        brain.store.add_turn(
+            self.session_id,
+            "assistant",
+            text,
+            meta={
+                "interrupted": not self.finished or text != produced,
+                "model": brain.llm.model,
+                "usage": brain.llm.last_usage,
+            },
+            label=brain.settings.assistant_name,
+            tz=brain.tz,
+        )

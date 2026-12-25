@@ -1,0 +1,35 @@
+# Settings for xiaobrain. Every key is optional; each can also be given as the
+# environment variable XIAOBRAIN_<KEY>. Run with: xiaobrain --config xiaobrain.yaml run
+
+# --- model ---
+provider: claude            # claude or openai
+# model: claude-opus-5-6    # default: claude-opus-5-6, or gpt-6.3-astra for openai
+# api_key: ""               # default: ANTHROPIC_API_KEY / OPENAI_API_KEY
+# effort: low               # reasoning effort; lower answers sooner
+assistant_name: Claude      # how the assistant refers to itself
+persona: ""                 # extra instructions, e.g. who lives in the home
+timezone: Asia/Shanghai
+
+# --- speaker ---
+# With one speaker on the account nothing is needed here.
+# hardware: LX06
+# mi_did: ""
+# device_name: ""
+continuous: true            # keep listening after each answer, no wake word needed
+mute_native: true           # cut off the built-in assistant's own answer
+
+# --- who answers ---
+mode: all                   # all: everything except device commands; keyword: only after a keyword
+keywords: ["请问", "请", "帮我"]
+# native_patterns: []       # regular expressions for commands left to the built-in assistant
+
+# --- memory and context ---
+data_dir: ./xiaobrain-data
+session_idle_minutes: 10    # a pause this long ends a conversation and saves memories
+memory_enabled: true
+document_token_budget: 150000
+
+# --- admin page ---
+admin_host: 127.0.0.1
+admin_port: 8080
+admin_token: ""             # set a long random string to enable the admin page

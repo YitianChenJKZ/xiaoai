@@ -5,7 +5,7 @@
 groups = ["default", "dev"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.1"
-content_hash = "sha256:a6311d713c3467d6beb0a6347b686414c85b2e9307c755fc7a73640557d9e0b5"
+content_hash = "sha256:2d19c5f2b8c90c70f899d66121d2e4abc2996ff5b04836ef1ab234aef017ecea"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.15"
@@ -149,6 +149,28 @@ groups = ["default"]
 files = [
     {file = "annotated_types-0.8.0-py3-none-any.whl", hash = "sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0"},
     {file = "annotated_types-0.8.0.tar.gz", hash = "sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7"},
+]
+
+[[package]]
+name = "anthropic"
+version = "2.25.0"
+requires_python = ">=3.10"
+summary = "The official Python library for the anthropic API"
+groups = ["default"]
+dependencies = [
+    "anyio<5,>=4.1.0",
+    "docstring-parser<1,>=0.15",
+    "httpx2<3,>=2.0.0",
+    "jiter<1,>=0.4.0",
+    "opentelemetry-api<2,>=1.1.0",
+    "pydantic<3,>=1.10.0",
+    "sniffio<2,>=1",
+    "truststore<1,>=0.10.5; sys_platform == \"darwin\" or sys_platform == \"win32\"",
+    "typing-extensions<5,>=4.14",
+]
+files = [
+    {file = "anthropic-2.25.0-py3-none-any.whl", hash = "sha256:59470fb899e8312fccb0b63314d97787f8b5ac2b2298cf4c8c21afd29a010f2e"},
+    {file = "anthropic-2.25.0.tar.gz", hash = "sha256:9e0c638dd9a94676220197762e23d85757c2e176e58100b8a3d46d1e99dcd6b5"},
 ]
 
 [[package]]
@@ -500,6 +522,17 @@ files = [
     {file = "cryptography-50.0.2-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:ce47f66801c20ec6c6632453bb5960fe38939e9306970b48b3a5a26de7745d94"},
     {file = "cryptography-50.0.2-cp39-abi3-win_amd64.whl", hash = "sha256:4e81d95e5bafc2d6e34e4bed780e53e4d5b9a2f928573428aa4d35fbec1eb0de"},
     {file = "cryptography-50.0.2.tar.gz", hash = "sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5"},
+]
+
+[[package]]
+name = "docstring-parser"
+version = "0.18.0"
+requires_python = ">=3.8"
+summary = "Parse Python docstrings in reST, Google and Numpydoc format"
+groups = ["default"]
+files = [
+    {file = "docstring_parser-0.18.0-py3-none-any.whl", hash = "sha256:b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b"},
+    {file = "docstring_parser-0.18.0.tar.gz", hash = "sha256:292510982205c12b1248696f44959db3cdd1740237a968ea1e2e7a900eeb2015"},
 ]
 
 [[package]]
@@ -1171,7 +1204,7 @@ files = [
 
 [[package]]
 name = "openai"
-version = "3.42.1"
+version = "3.76.1"
 requires_python = ">=3.10"
 summary = "The official Python library for the openai API"
 groups = ["default"]
@@ -1184,8 +1217,8 @@ dependencies = [
     "typing-extensions<5,>=4.14",
 ]
 files = [
-    {file = "openai-3.42.1-py3-none-any.whl", hash = "sha256:c1959518a8e26f81a3564357082cb684540be639a21fece35ac5619415a3eadc"},
-    {file = "openai-3.42.1.tar.gz", hash = "sha256:4222d919374648ff572753626e942f26eb1ece8a5e0e9a2708c9be4d560f070f"},
+    {file = "openai-3.76.1-py3-none-any.whl", hash = "sha256:7f19d5b371e35f9b95d78b1c2102ce50081dae78ff322d920bdc5b1a9de25eb8"},
+    {file = "openai-3.76.1.tar.gz", hash = "sha256:04d08c01d7ed55cee7adb92476b4832f17f153e361acd8c7beb7f719cde89201"},
 ]
 
 [[package]]

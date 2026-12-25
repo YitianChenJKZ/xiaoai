@@ -1,0 +1,183 @@
+# xiaobrain: Claude or ChatGPT as the voice of a Xiaomi AI speaker
+
+Talk to your Xiaomi AI speaker and have Claude or an OpenAI model answer, with
+documents you upload as context and a memory that carries over between
+conversations. Nothing is installed on the speaker and no extra device sits in
+your home.
+
+## How it works
+
+```
+ you ──speech──▶ Xiaomi speaker ──▶ Xiaomi cloud ◀──poll── xiaobrain (cloud host)
+                      ▲                    ▲                    │
+                      └────── "say this" ──┴────────────────────┤
+                                                                ▼
+                                                    Claude / OpenAI API
+                                               + your documents + memory (SQLite)
+```
+
+1. You say the wake word and speak as usual. The speaker's own speech
+   recognition turns it into text, which appears in your Xiaomi account's
+   conversation history.
+2. xiaobrain watches that history through the Xiaomi cloud, using your own
+   account the same way the Mi Home app does.
+3. Unless it is a device command (lights, music, alarms, weather), xiaobrain
+   stops the built-in assistant's answer, sends your question to the model
+   together with your uploaded documents, long-term memory and the current
+   conversation, and streams the reply.
+4. The reply is spoken by the speaker sentence by sentence. The microphone
+   re-opens afterwards, so you can keep talking without the wake word.
+5. Every exchange is logged. When a conversation goes quiet, the model distills
+   it into long-term memories that are part of every later conversation.
+
+Because both hearing and speaking go through the Xiaomi cloud, xiaobrain does
+not need to be on your home network. It is one small process that can run on a
+cloud host for a few dollars a month. That is the "no extra hardware" part: the
+speaker's firmware cannot call a model by itself, so something has to run
+somewhere, and a cloud host means it is not a box in your home.
+
+### What to expect
+
+- There is a delay of roughly two to four seconds: the cloud history is polled
+  once a second, then the model starts answering. You may hear the first word
+  or two of the built-in assistant before it is cut off.
+- The voice is the speaker's own text-to-speech voice.
+- The built-in assistant still handles lights, music, volume, alarms, timers
+  and weather. Which phrases stay with it is configurable (`native_patterns`).
+- Talking over an answer stops it. The log records how much was actually spoken.
+- You pay for model API usage and for the cloud host.
+
+## 1. Try it on your computer
+
+Requires Python 3.12 or newer and [PDM](https://pdm-project.org/).
+
+```shell
+pdm install
+```
+
+Log in to Xiaomi once. This may ask for a verification code sent to your phone
+or email, which is why it is done on a computer with a terminal:
+
+```shell
+pdm run xiaobrain login
+```
+
+It lists your speakers and saves the login token to `xiaobrain-data/mi.token`.
+If you have more than one speaker, put `mi_did` or `device_name` in the
+settings (see `xiaobrain.yaml.example`).
+
+Check each half separately before running everything:
+
+```shell
+pdm run xiaobrain say "你好，我是 Claude"     # the speaker should say this
+pdm run xiaobrain listen                      # say something; it should be printed
+pdm run xiaobrain ask "用一句话介绍你自己"     # the model answers in the terminal
+```
+
+`ask` needs model credentials: `ant auth login` or `ANTHROPIC_API_KEY` for
+Claude (ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart),
+or `--provider openai` with `OPENAI_API_KEY`.
+
+Then run the whole thing and talk to the speaker:
+
+```shell
+pdm run xiaobrain run
+```
+
+`pdm run xiaobrain chat` runs the same loop in the terminal with typed text in
+place of the speaker, which is handy for trying context and memory.
+
+## 2. Give it context and check its memory
+
+```shell
+pdm run xiaobrain doc add family-notes.md     # plain text: .txt .md .csv .json
+pdm run xiaobrain doc list
+pdm run xiaobrain memory list                 # what it has learned so far
+pdm run xiaobrain memory add "奶奶对花生过敏"
+pdm run xiaobrain memory distill              # save memories from recent talk now
+pdm run xiaobrain log                         # recent conversation
+```
+
+Uploaded documents are part of every request, up to `document_token_budget`.
+An upload that would exceed the budget is refused with a message rather than
+cut short.
+
+Everything is kept in `data_dir`:
+
+| File | Content |
+| --- | --- |
+| `brain.sqlite3` | conversations, memories, documents, everything the speaker heard |
+| `transcripts/YYYY-MM-DD.md` | a readable log of each day |
+| `memory.md` | the current long-term memory, rewritten whenever it changes |
+| `mi.token` | the Xiaomi login token |
+
+The admin page offers the same from a browser (upload, memory, log, and a box
+to ask by text). It is off until `admin_token` is set. Open
+`http://127.0.0.1:8080/` and enter the token.
+
+## 3. Run it in the cloud
+
+Any host that runs a Docker container continuously works. The image is built
+from `deploy/Dockerfile`; `deploy/fly.toml` and `deploy/docker-compose.yml` are
+ready-made examples.
+
+The host needs three secrets:
+
+| Secret | Value |
+| --- | --- |
+| `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | the model API key |
+| `XIAOBRAIN_MI_TOKEN` | output of `pdm run xiaobrain login --export` on your computer |
+| `XIAOBRAIN_ADMIN_TOKEN` | a long random string, the password of the admin page |
+
+and a persistent volume mounted at `/data`.
+
+Why the token is exported from your computer: Xiaomi often blocks or challenges
+logins from data-centre addresses, and a cloud host cannot ask you for a
+verification code. A token created at home is renewed silently afterwards. If
+it ever stops working, the admin page status shows the reason; run
+`xiaobrain login --export` again and update the secret (delete `/data/mi.token`
+on the volume so the new secret is used).
+
+With Fly.io, for example:
+
+```shell
+fly launch --no-deploy --copy-config --config deploy/fly.toml
+fly volumes create xiaobrain_data --size 1
+fly secrets set ANTHROPIC_API_KEY=... XIAOBRAIN_MI_TOKEN=... XIAOBRAIN_ADMIN_TOKEN=...
+fly deploy --config deploy/fly.toml
+```
+
+The machine must stay on (the examples disable auto-stop), because the service
+polls for speech all the time.
+
+## Settings
+
+All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
+given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
+environment; the environment wins over the file. The ones that matter most:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `provider` | `claude` or `openai` | `claude` |
+| `model` | model id | `claude-opus-5-6`, or `gpt-6.3-astra` for OpenAI |
+| `effort` | reasoning effort; lower answers sooner | `low` for Claude |
+| `assistant_name` | what the assistant calls itself | `Claude` / `ChatGPT` |
+| `persona` | extra instructions, such as who lives in the home | |
+| `mode` | `all`, or `keyword` to answer only after one of `keywords` | `all` |
+| `native_patterns` | regular expressions for commands left to the speaker | device, media, alarm, weather phrases |
+| `continuous` | re-open the microphone after each answer | `true` |
+| `session_idle_minutes` | a pause this long ends a conversation | `10` |
+| `timezone` | zone for the time the model sees | host zone |
+
+Notes on Claude: the default model `claude-opus-5-6` requires 30-day data
+retention on your Anthropic organization. Requests opt in to Anthropic's
+server-side fallback, so a question the model's safety classifiers decline is
+retried on another Claude model; set `fallbacks: false` to turn that off.
+
+## Privacy
+
+xiaobrain reads the conversation history of the speaker in your Xiaomi account
+and stores what it hears, its answers and its memories in `data_dir` on the host
+you choose. Questions routed to the model are sent to Anthropic or OpenAI with
+your documents and memories. Everyone who talks to the speaker is covered by
+this, so tell the people you live with.

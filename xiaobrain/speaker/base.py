@@ -1,0 +1,47 @@
+"""The interface between the engine and whatever plays the role of the speaker."""
+
+from __future__ import annotations
+
+import abc
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Utterance:
+    """Something a person said to the speaker."""
+
+    text: str
+    ts_ms: int
+    #: What the speaker's built-in assistant answered, when known.
+    native_answer: str = ""
+    raw: dict[str, Any] = field(default_factory=dict, compare=False)
+
+
+class Speaker(abc.ABC):
+    @abc.abstractmethod
+    async def start(self) -> None:
+        """Connect and get ready to listen."""
+
+    @abc.abstractmethod
+    async def listen(self) -> Utterance:
+        """Wait for the next new utterance."""
+
+    @abc.abstractmethod
+    async def say(self, text: str) -> None:
+        """Speak ``text`` and return once it has been spoken."""
+
+    @abc.abstractmethod
+    async def interrupt(self) -> None:
+        """Stop whatever the speaker is saying or playing right now."""
+
+    @abc.abstractmethod
+    async def wake(self) -> None:
+        """Open the microphone for a follow-up, as if the wake word was said."""
+
+    @abc.abstractmethod
+    async def close(self) -> None: ...
+
+    def describe(self) -> dict[str, Any]:
+        """Facts for the status page."""
+        return {}

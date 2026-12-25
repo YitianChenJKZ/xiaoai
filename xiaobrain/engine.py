@@ -1,0 +1,261 @@
+"""The loop: hear, decide who answers, ask the model, speak."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from contextlib import suppress
+from typing import Any
+
+from xiaobrain.brain import Brain, PendingReply
+from xiaobrain.config import Settings
+from xiaobrain.llm.base import LLMError, LLMRefused
+from xiaobrain.speaker.base import Speaker, Utterance
+from xiaobrain.store import Store
+
+log = logging.getLogger("xiaobrain.engine")
+
+#: Sentences that queued up while the speaker was busy are spoken together, up
+#: to about this many characters, so the voice does not pause between each.
+MERGE_CHARS = 120
+#: How long to keep silencing the built-in assistant while the model thinks.
+MUTE_SECONDS = 8.0
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+ROUTE_MODEL = "model"
+ROUTE_NATIVE = "native"
+ROUTE_IGNORE = "ignore"
+
+
+class _Outbox:
+    """Hands reply pieces from the model to the voice, merging what piles up."""
+
+    def __init__(self) -> None:
+        self._items: list[str] = []
+        self._done = False
+        self._error: BaseException | None = None
+        self._event = asyncio.Event()
+
+    def put(self, text: str) -> None:
+        self._items.append(text)
+        self._event.set()
+
+    def finish(self, error: BaseException | None = None) -> None:
+        self._done, self._error = True, error
+        self._event.set()
+
+    async def take(self) -> str | None:
+        """The next text to speak, or ``None`` when the reply is complete."""
+        while not self._items:
+            if self._done:
+                if self._error:
+                    raise self._error
+                return None
+            self._event.clear()
+            await self._event.wait()
+        text = self._items.pop(0)
+        while self._items and len(text) + len(self._items[0]) <= MERGE_CHARS:
+            text += self._items.pop(0)
+        return text
+
+
+class Engine:
+    def __init__(
+        self, settings: Settings, store: Store, brain: Brain, speaker: Speaker
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.brain = brain
+        self.speaker = speaker
+        self._native = [re.compile(p, re.IGNORECASE) for p in settings.native_patterns]
+        self._answer: asyncio.Task[None] | None = None
+        self.started_ms = 0
+        self.answered = 0
+        self.state = "starting"
+        self.last_error = ""
+
+    # --- routing --------------------------------------------------------
+    def route(self, text: str) -> tuple[str, str]:
+        """Decide who answers ``text``: the model, the built-in assistant, or nobody."""
+        settings = self.settings
+        query = text.strip()
+        bare = query.strip("，。！？,.!? ")
+        if not bare or bare == settings.wake_word:
+            # Also what our own wake-up command shows up as.
+            return ROUTE_IGNORE, ""
+        if query.startswith(settings.wake_word):
+            query = query[len(settings.wake_word) :].lstrip("，,。 ")
+        lowered = query.lower()
+        for keyword in sorted(settings.keywords, key=len, reverse=True):
+            if lowered.startswith(keyword.lower()):
+                rest = query[len(keyword) :].lstrip("，,：: ")
+                if settings.mode == "keyword":
+                    return (ROUTE_MODEL, rest) if rest else (ROUTE_IGNORE, "")
+                break
+        else:
+            if settings.mode == "keyword":
+                return ROUTE_NATIVE, query
+        if any(pattern.search(query) for pattern in self._native):
+            return ROUTE_NATIVE, query
+        return ROUTE_MODEL, query
+
+    # --- main loop ------------------------------------------------------
+    async def run(self) -> None:
+        maintenance = asyncio.create_task(self.brain.maintain())
+        try:
+            await self._connect()
+            self.started_ms = int(time.time() * 1000)
+            while True:
+                try:
+                    utterance = await self.speaker.listen()
+                except EOFError:
+                    # The speaker has nothing more to say (a terminal closed).
+                    await self.idle()
+                    return
+                await self.handle(utterance)
+        finally:
+            self.state = "stopped"
+            await self._stop(self._answer)
+            await self._stop(maintenance)
+
+    async def _connect(self) -> None:
+        """Connect to the speaker, retrying so a cloud host can show why it waits."""
+        delay = 30.0
+        while True:
+            try:
+                await self.speaker.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.state, self.last_error = "waiting for speaker", str(error)
+                log.error(
+                    "Cannot reach the speaker: %s. Retrying in %ds.", error, delay
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 900.0)
+            else:
+                self.state, self.last_error = "listening", ""
+                return
+
+    async def handle(self, utterance: Utterance) -> None:
+        route, query = self.route(utterance.text)
+        self.store.log_utterance(
+            utterance.ts_ms,
+            utterance.text,
+            utterance.native_answer,
+            route,
+            utterance.raw,
+        )
+        log.info("Heard %r -> %s", utterance.text, route)
+        if route == ROUTE_IGNORE:
+            return
+        # Anything a person says ends the answer in progress.
+        await self._stop(self._answer)
+        self._answer = None
+        if route == ROUTE_MODEL:
+            self._answer = asyncio.create_task(self._respond(query))
+
+    async def idle(self) -> None:
+        """Wait until the answer in progress, if any, has been spoken."""
+        if self._answer:
+            with suppress(asyncio.CancelledError):
+                await self._answer
+
+    @staticmethod
+    async def _stop(task: asyncio.Task[Any] | None) -> None:
+        if task and not task.done():
+            task.cancel()
+        if task:
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    # --- answering ------------------------------------------------------
+    async def _respond(self, query: str) -> None:
+        pending = self.brain.begin(query)
+        outbox = _Outbox()
+        producer = asyncio.create_task(self._produce(pending, outbox))
+        mute = (
+            asyncio.create_task(self._mute_native())
+            if self.settings.mute_native
+            else None
+        )
+        spoken: list[str] = []
+        completed = False
+        try:
+            while (text := await outbox.take()) is not None:
+                if mute:
+                    await self._stop(mute)
+                    mute = None
+                spoken.append(text)
+                await self.speaker.say(text)
+            completed = True
+            self.answered += 1
+        except LLMRefused as error:
+            log.warning("%s", error)
+            await self._apologise(query, refused=True)
+        except LLMError as error:
+            self.last_error = str(error)
+            log.error("No answer from the model: %s", error)
+            await self._apologise(query, refused=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # a speaker failure must not end the loop
+            self.last_error = str(error)
+            log.exception("Could not speak the answer")
+        finally:
+            await self._stop(mute)
+            await self._stop(producer)
+            pending.commit(None if completed else "".join(spoken))
+        if self.settings.continuous:
+            try:
+                await self.speaker.wake()
+            except Exception as error:
+                log.warning("Could not re-open the microphone: %s", error)
+
+    async def _produce(self, pending: PendingReply, outbox: _Outbox) -> None:
+        try:
+            async for piece in pending.pieces():
+                outbox.put(piece)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            outbox.finish(error)
+        else:
+            outbox.finish()
+
+    async def _mute_native(self) -> None:
+        """Keep the built-in assistant quiet until the model's first words are ready."""
+        deadline = time.monotonic() + MUTE_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                await self.speaker.interrupt()
+            except Exception as error:
+                log.debug("Could not silence the speaker: %s", error)
+            await asyncio.sleep(0.5)
+
+    async def _apologise(self, query: str, refused: bool) -> None:
+        name = self.settings.assistant_name
+        if _CJK.search(query):
+            text = (
+                "这个问题我没办法回答。"
+                if refused
+                else f"抱歉，我现在联系不上{name}，请稍后再试。"
+            )
+        else:
+            text = (
+                "Sorry, I can't help with that one."
+                if refused
+                else f"Sorry, I can't reach {name} right now. Please try again later."
+            )
+        with suppress(Exception):
+            await self.speaker.say(text)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "started_ms": self.started_ms,
+            "answered": self.answered,
+            "last_error": self.last_error,
+        }
