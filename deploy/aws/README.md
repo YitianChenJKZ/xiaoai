@@ -101,13 +101,10 @@ both again:
 aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE" --document-name AWS-RunShellScript --parameters '{"commands":["systemctl restart xiaobrain"]}'
 ```
 
-If the Xiaomi login expires (the admin page status says so), store a new
-`XIAOBRAIN_MI_TOKEN`, then remove the old token file before restarting, because
-the secret is only used when no token file exists:
-
-```shell
-aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE" --document-name AWS-RunShellScript --parameters '{"commands":["rm -f /var/lib/xiaobrain/mi.token","systemctl restart xiaobrain"]}'
-```
+If the Xiaomi login expires (the admin page status says so), run
+`xiaobrain login --export` at home, store the new `XIAOBRAIN_MI_TOKEN` as in
+step 2, and restart the service as above. A changed secret replaces the old
+token.
 
 Memory lives on the instance disk (`/var/lib/xiaobrain`). Deleting the stack
 deletes it; take an EBS snapshot first if you want to keep it.

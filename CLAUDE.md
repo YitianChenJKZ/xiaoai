@@ -53,6 +53,8 @@ Neither app can be run for real here: both need a Xiaomi account and a physical 
 3. For `model`, `Engine._respond()` runs three things concurrently: a mute task that keeps pausing the built-in assistant until the model's first words are ready, a producer that streams `PendingReply.pieces()` into an `_Outbox`, and the speaking loop that takes merged pieces from the outbox and calls `speaker.say()`.
 4. When done it calls `speaker.wake()` (if `continuous`) so a follow-up needs no wake word.
 
+A reply must produce its first words within `reply_timeout`; silence, an error and a refusal all end in a short spoken apology (the mute task is stopped first, or it would cut the apology off). A question that ended that way is marked `unanswered` on its turn and left out of later requests.
+
 Any new utterance that is not `ignore` cancels the answer task. `PendingReply.commit(heard)` then logs only the text whose `say()` had started and marks the turn `interrupted`. Producing and logging are separate on purpose: text is generated faster than it is spoken, so only the engine knows what was heard. `Brain.reply()` / `ask()` are the simple path (admin, CLI) that log everything produced.
 
 ### Brain, prompt and memory (`brain.py`, `prompt.py`, `store.py`)
@@ -78,10 +80,11 @@ Everything goes through the Xiaomi cloud with the owner's account, using the `mi
 
 Two local subclasses work around upstream `miservice==3.0.1` behaviour that would strand an unattended host, since a cloud host cannot enter a verification code:
 
-- Upstream erases the whole token when a request is rejected or a login attempt fails, then logs in as a new device. `KeepingTokenStore` drops only the service tokens and keeps `deviceId`/`userId`/`passToken`, so the next attempt renews silently with the passToken. It must drop the service tokens: keeping them reloads the stale token and the upstream retry fails.
-- `MiAccount` loads the saved token before every request and login, and follows Xiaomi's phone-confirmation redirect after a verification code.
+- Upstream erases the whole token when a request is rejected or a login attempt fails, then logs in as a new device. `KeepingTokenStore` always keeps `deviceId`/`userId`/`passToken` and drops only the rejected service's token (it must drop that one: keeping it reloads the stale token and the upstream retry fails). Writes are atomic.
+- `MiAccount` loads the saved token before every request and login, lets one task at a time touch the token (re-entrant, because upstream's retry calls back into it), restores the other service's token when one login fails, and sets `needs_person` when Xiaomi rejects the password, wants a verification code, or the saved login expired with no password. While `needs_person` is set it refuses further logins without contacting Xiaomi until the token file changes; each attempt would add a failed login or a text message to the account.
+- `otp_callback` is always passed to the account, `None` included: the upstream default prompts on the terminal after having Xiaomi send a code. Only `xiaobrain login` passes a prompt.
 
-`listen()` never raises for network or auth problems: `_recover()` renews the login immediately on a rejected token (HTTP 401/403 or a non-JSON reply), backs off exponentially otherwise, and records `last_error` for the status page. `bootstrap_token()` creates the token file from the `XIAOBRAIN_MI_TOKEN` secret (output of `xiaobrain login --export`), which is how a cloud host gets its login. There is no "finished speaking" signal, so `say()` waits an estimated duration and then polls playback status.
+`listen()` never raises for network or auth problems: `_recover()` is the one place that renews the login (immediately on a rejected token: HTTP 401/403 or a non-JSON reply), backs off up to a minute otherwise, and records `last_error` for the status page. A transport error is not a login failure and must not be worded or treated as one. After a gap longer than `stale_after` the baseline is taken again, so questions asked while deaf are not answered late. `bootstrap_token()` writes the token file from the `XIAOBRAIN_MI_TOKEN` secret (output of `xiaobrain login --export`) when there is none or when the secret changed. There is no "finished speaking" signal, so `say()` waits an estimated duration and then polls playback status.
 
 ### Settings and admin
 

@@ -45,6 +45,9 @@ somewhere, and a cloud host means it is not a box in your home.
 - The built-in assistant still handles lights, music, volume, alarms, timers
   and weather. Which phrases stay with it is configurable (`native_patterns`).
 - Talking over an answer stops it. The log records how much was actually spoken.
+- When the model cannot answer (no credit, network trouble, a declined
+  question, no reply within `reply_timeout`), the speaker says so briefly
+  instead of staying silent.
 - You pay for model API usage and for the cloud host.
 
 ## 1. Try it on your computer
@@ -145,11 +148,12 @@ Whatever the host, it needs three secrets:
 and persistent storage mounted at `/data`.
 
 Why the token is exported from your computer: Xiaomi often blocks or challenges
-logins from data-centre addresses, and a cloud host cannot ask you for a
-verification code. A token created at home is renewed silently afterwards. If
-it ever stops working, the admin page status shows the reason; run
-`xiaobrain login --export` again, update the secret, and delete `mi.token` in
-the data directory so the new secret is used.
+logins from data-centre addresses, and a cloud host cannot enter a verification
+code. A token created at home is renewed silently afterwards, and the host
+never asks Xiaomi to send a code. If the login ever stops working, the admin
+page status says so; run `xiaobrain login --export` at home again (it asks for
+the password when the saved login has expired) and update the secret. The new
+secret replaces the old token at the next start.
 
 The host must stay on, because the service polls for speech all the time. The
 examples are configured that way.
@@ -171,6 +175,7 @@ environment; the environment wins over the file. The ones that matter most:
 | `native_patterns` | regular expressions for commands left to the speaker | device, media, alarm, weather phrases |
 | `continuous` | re-open the microphone after each answer | `true` |
 | `session_idle_minutes` | a pause this long ends a conversation | `10` |
+| `reply_timeout` | seconds to wait for the first words of a reply | `30` |
 | `timezone` | zone for the time the model sees | host zone |
 
 Notes on Claude: the default model `claude-opus-5-6` requires 30-day data
