@@ -118,10 +118,15 @@ to ask by text). It is off until `admin_token` is set. Open
 ## 3. Run it in the cloud
 
 Any host that runs a Docker container continuously works. The image is built
-from `deploy/Dockerfile`; `deploy/fly.toml` and `deploy/docker-compose.yml` are
-ready-made examples.
+from `deploy/Dockerfile`. Ready-made targets:
 
-The host needs three secrets:
+- **AWS**: `deploy/aws/` has a CloudFormation template for one small EC2
+  instance with the secrets in SSM Parameter Store and no inbound port. Follow
+  `deploy/aws/README.md`.
+- **Fly.io**: `deploy/fly.toml`.
+- **Any server with Docker**: `deploy/docker-compose.yml`.
+
+Whatever the host, it needs three secrets:
 
 | Secret | Value |
 | --- | --- |
@@ -129,26 +134,17 @@ The host needs three secrets:
 | `XIAOBRAIN_MI_TOKEN` | output of `pdm run xiaobrain login --export` on your computer |
 | `XIAOBRAIN_ADMIN_TOKEN` | a long random string, the password of the admin page |
 
-and a persistent volume mounted at `/data`.
+and persistent storage mounted at `/data`.
 
 Why the token is exported from your computer: Xiaomi often blocks or challenges
 logins from data-centre addresses, and a cloud host cannot ask you for a
 verification code. A token created at home is renewed silently afterwards. If
 it ever stops working, the admin page status shows the reason; run
-`xiaobrain login --export` again and update the secret (delete `/data/mi.token`
-on the volume so the new secret is used).
+`xiaobrain login --export` again, update the secret, and delete `mi.token` in
+the data directory so the new secret is used.
 
-With Fly.io, for example:
-
-```shell
-fly launch --no-deploy --copy-config --config deploy/fly.toml
-fly volumes create xiaobrain_data --size 1
-fly secrets set ANTHROPIC_API_KEY=... XIAOBRAIN_MI_TOKEN=... XIAOBRAIN_ADMIN_TOKEN=...
-fly deploy --config deploy/fly.toml
-```
-
-The machine must stay on (the examples disable auto-stop), because the service
-polls for speech all the time.
+The host must stay on, because the service polls for speech all the time. The
+examples are configured that way.
 
 ## Settings
 

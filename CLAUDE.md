@@ -39,7 +39,7 @@ Neither app can be run for real here: both need a Xiaomi account and a physical 
 - `requirements.txt` is written by the `pdm-autoexport` plugin when a command writes the lockfile; never edit it by hand. The plugin must be installed next to PDM (`pip install pdm-autoexport==0.2.0`, or `pdm install --plugins`); nothing in CI checks the file.
 - `pdm.lock` ships to users: `pdm-build-locked` turns it into the `xiaogpt[locked]` extra, and the root `Dockerfile` installs with `--frozen-lockfile`.
 - The version comes from git tags (`source = "scm"`); this repository has no tags. The workflows are inherited from upstream and hard-code its targets: any pushed tag runs `release.yaml` (PyPI project `xiaogpt`, Docker image `yihong0618/xiaogpt`), and non-PR CI runs push `yihong0618/xiaogpt:latest`. Do not push tags.
-- The root `Dockerfile` is the xiaogpt image (`pdm install --no-self`, so its entry point is the root `xiaogpt.py`, not the console script). `deploy/Dockerfile` is the xiaobrain image and installs only what xiaobrain imports; keep its package list in step with xiaobrain's imports.
+- The root `Dockerfile` is the xiaogpt image (`pdm install --no-self`, so its entry point is the root `xiaogpt.py`, not the console script). `deploy/Dockerfile` is the xiaobrain image and installs only what xiaobrain imports; keep its package list in step with xiaobrain's imports. `deploy/aws/template.yaml` (CloudFormation, checked with `cfn-lint`, never deployed from here), `deploy/fly.toml` and `deploy/docker-compose.yml` are deployment examples for it.
 - `.gitignore` ignores `*.json`, `*.sh`, `config/`, `xiao_config.yaml`, `xiaobrain.yaml` and `xiaobrain-data/`, so new files of those kinds are silently untracked.
 
 ## xiaobrain architecture

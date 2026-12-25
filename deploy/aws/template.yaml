@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  xiaobrain on one small EC2 instance. The container image comes from ECR and
+  the secrets from SSM Parameter Store. No inbound port is opened: the admin
+  page is reached through SSM port forwarding.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: >-
+      The xiaobrain image in ECR, for example
+      123456789012.dkr.ecr.eu-west-2.amazonaws.com/xiaobrain:latest
+    AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+$
+  ParameterPrefix:
+    Type: String
+    Default: /xiaobrain
+    Description: >-
+      SSM Parameter Store path. Every parameter directly under it becomes an
+      environment variable of the container, named after its last path segment.
+    AllowedPattern: ^/[A-Za-z0-9_./-]+[A-Za-z0-9_.-]$
+  InstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.nano, t4g.micro, t4g.small]
+    Description: Arm instances; the image must be built for linux/arm64.
+  Timezone:
+    Type: String
+    Default: Asia/Shanghai
+    Description: IANA time zone for the time the assistant sees.
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: read-xiaobrain-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/*
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: xiaobrain - outbound only, no inbound access
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
+      MetadataOptions:
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: xiaobrain
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /var/lib/xiaobrain
+
+          # Runs at every boot and on `systemctl restart xiaobrain`: fetch the
+          # current secrets and image, then (re)start the container.
+          cat > /usr/local/bin/xiaobrain-start <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          REGION=${AWS::Region}
+          IMAGE=${ImageUri}
+          umask 077
+          aws ssm get-parameters-by-path --region "$REGION" \
+            --path "${ParameterPrefix}" --with-decryption \
+            --query 'Parameters[].[Name,Value]' --output text |
+            while IFS=$'\t' read -r name value; do
+              printf '%s=%s\n' "${!name##*/}" "$value"
+            done > /etc/xiaobrain.env
+          aws ecr get-login-password --region "$REGION" |
+            docker login --username AWS --password-stdin "${!IMAGE%%/*}"
+          docker pull "$IMAGE"
+          docker rm -f xiaobrain 2>/dev/null || true
+          # Memory, logs and the Xiaomi token live in /var/lib/xiaobrain on the
+          # instance disk. The admin page listens on the instance's loopback only.
+          docker run -d --name xiaobrain --restart unless-stopped \
+            --env-file /etc/xiaobrain.env \
+            -e XIAOBRAIN_TIMEZONE=${Timezone} \
+            -p 127.0.0.1:8080:8080 \
+            -v /var/lib/xiaobrain:/data \
+            "$IMAGE"
+          SCRIPT
+          chmod 755 /usr/local/bin/xiaobrain-start
+
+          cat > /etc/systemd/system/xiaobrain.service <<'UNIT'
+          [Unit]
+          Description=xiaobrain container
+          After=docker.service network-online.target
+          Wants=network-online.target
+          Requires=docker.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/bin/xiaobrain-start
+          ExecStop=/usr/bin/docker stop xiaobrain
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now xiaobrain
+
+Outputs:
+  InstanceId:
+    Description: Use with `aws ssm start-session --target` for logs and the admin page.
+    Value: !Ref Instance
