@@ -678,6 +678,65 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         await host.say_to_speaker("给我讲个笑话")
         self.assertIn("八进制", self.cloud.spoken[-1])
 
+    async def test_the_login_outlives_its_file(self):
+        # The file is deleted, or overwritten with something that is not a
+        # login, while the service runs. The login the service has goes on
+        # from memory: when its tokens run out it renews with the identity it
+        # had, not as a new device (which would need a verification code).
+        server = await self.model_server(FakeAnthropic)
+        home = Household(self, self.cloud, server, "claude", self.data)
+        await home.start()
+        await home.say_to_speaker("给我讲个笑话")
+        token_file = self.data / "mi.token"
+        devices = set(self.cloud.login_device_ids)
+        self.assertEqual(len(devices), 1)
+        made_up = json.dumps({"micoapi": ["made", "up"]})
+        for number, content in enumerate((None, made_up, '{"deviceId": "half')):
+            with self.subTest(content=content):
+                if content is None:
+                    token_file.unlink()
+                else:
+                    token_file.write_text(content)
+                self.cloud.expire_service_tokens()
+                said = len(self.cloud.spoken)
+                await home.say_to_speaker(f"给我讲个笑话，第{number + 2}个")
+                self.assertEqual(len(self.cloud.spoken), said + 1)
+                self.assertIn("八进制", self.cloud.spoken[-1])
+                self.assertEqual(home.speaker.last_error, "")
+                # Renewed as the same device, and without the password.
+                self.assertEqual(set(self.cloud.login_device_ids), devices)
+                self.assertEqual(self.cloud.password_logins, 1)
+                # The renewed login is written, so a restart finds it.
+                saved = json.loads(token_file.read_text())
+                self.assertEqual(saved["deviceId"], next(iter(devices)))
+                self.assertIn("micoapi", saved)
+
+    async def test_a_file_that_is_not_a_login_is_no_login(self):
+        # A hand-made file with a service token and no identity. The client
+        # would fail on it with a KeyError; the status has to say what to do.
+        self.data.mkdir(parents=True, exist_ok=True)
+        token_file = self.data / "mi.token"
+        made_up = json.dumps({"micoapi": ["made", "up"]})
+        token_file.write_text(made_up)
+        server = await self.model_server(FakeAnthropic)
+        host = Household(
+            self, self.cloud, server, "claude", self.data, account="", password=""
+        )
+        with self.assertLogs("xiaobrain.speaker", "WARNING") as logged:
+            with self.assertRaisesRegex(SpeakerError, "xiaobrain login"):
+                await host.speaker.start()
+        self.assertIn("is not a Xiaomi login", "\n".join(logged.output))
+        self.assertEqual(token_file.read_text(), made_up)
+        self.assertEqual(self.cloud.password_logins, 0)
+        await host.speaker.close()
+        # With an account and password the service logs in and replaces it.
+        home = Household(self, self.cloud, server, "claude", self.data)
+        with self.assertLogs("xiaobrain.speaker", "WARNING"):
+            await home.start()
+        await home.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertIn("passToken", json.loads(token_file.read_text()))
+
     async def test_after_a_long_gap_old_questions_are_not_answered(self):
         server = await self.model_server(FakeAnthropic)
         home = Household(self, self.cloud, server, "claude", self.data)
@@ -1379,12 +1438,18 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         await store.save_token({**token, "micoapi": ["s", "newest"]})
         self.assertEqual((await store.on_disk())["micoapi"], ["s", "newest"])
         self.assertEqual(await store.load_token(), await store.on_disk())
-        # A hand-made file without an identity gives none to protect.
+        # A hand-made file without an identity is not a login. It is never
+        # handed to the client, which would fail on it, and it is left alone.
         handmade = KeepingTokenStore(str(Path(self.tmp.name) / "other.token"))
-        Path(handmade.token_path).write_text(json.dumps({"micoapi": ["s", "stale"]}))
+        made_up = json.dumps({"micoapi": ["s", "stale"]})
+        Path(handmade.token_path).write_text(made_up)
+        with self.assertLogs("xiaobrain.speaker", "WARNING") as logged:
+            self.assertIsNone(await handmade.load_token())
+            self.assertIsNone(await handmade.load_token())
+        self.assertEqual(len(logged.records), 1)
         handmade.rejected = "micoapi"
         await handmade.save_token()
-        self.assertFalse(Path(handmade.token_path).exists())
+        self.assertEqual(Path(handmade.token_path).read_text(), made_up)
 
 
 class CheckCommand(unittest.IsolatedAsyncioTestCase):

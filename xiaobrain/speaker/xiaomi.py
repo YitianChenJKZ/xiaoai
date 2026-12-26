@@ -94,6 +94,11 @@ def _write_private(path: str, text: str) -> None:
             f.write(text)
 
 
+def _is_login(token: dict) -> bool:
+    """Whether a token file's content is a login: it has the account identity."""
+    return all(key in token for key in PASS_TOKEN_KEYS)
+
+
 def _as_saved(token: dict) -> dict:
     """``token`` as it reads back from the file (JSON has lists, not tuples)."""
     return json.loads(json.dumps(token))
@@ -121,11 +126,23 @@ class KeepingTokenStore(MiTokenStore):
     #: again after every rejected request, so it has to be served from here.
     _unsaved: dict | None = None
     _warned = False
+    _warned_not_a_login = False
 
     async def load_token(self) -> dict | None:
         if self._unsaved is not None:
             return dict(self._unsaved)
-        return await self.on_disk()
+        found = await self.on_disk()
+        if found and not _is_login(found):
+            # A service token without the identity it belongs to cannot be
+            # used; the upstream client would fail on it with a KeyError.
+            if not self._warned_not_a_login:
+                log.warning(
+                    "The token file at %s is not a Xiaomi login; ignoring it.",
+                    self.token_path,
+                )
+            self._warned_not_a_login = True
+            return None
+        return found
 
     async def on_disk(self) -> dict | None:
         """What the file itself holds, whoever wrote it."""
@@ -145,24 +162,40 @@ class KeepingTokenStore(MiTokenStore):
         self._unsaved = None
 
     async def save_token(self, token: dict | None = None) -> None:
+        """Write a new login, or (without ``token``) forget what was rejected.
+
+        The file is rewritten with an older token only while it still holds
+        what this process last read or wrote. A file that is gone, or holds
+        something else (a copy under way, a hand-made file), is left as it
+        is and the login goes on from memory; a new login that someone has
+        put there is taken up at the next request (`MiAccount.take_new_file`).
+        """
         if not token:
             found = await self.on_disk()
-            if found and found != self.disk and self._unsaved is None and self.disk:
-                # Someone has just put a new file here. It is taken up at the
-                # next request (`MiAccount.take_new_file`), not rewritten.
+            ours = found == self.disk
+            if not ours and found and _is_login(found):
                 return
-            saved = await self.load_token()
+            saved = self._unsaved or (found if ours else None) or self.disk
             if not saved:
                 return
             if self.rejected:
                 token = {k: v for k, v in saved.items() if k != self.rejected}
-            elif all(key in saved for key in PASS_TOKEN_KEYS):
+            else:
                 token = {key: saved[key] for key in PASS_TOKEN_KEYS}
-            if not token:
-                # No identity to protect (a hand-made file): as upstream does.
-                self.disk = self._unsaved = None
-                await super().save_token()
+            if not ours:
+                self._unsaved = token
                 return
+        await self._write(token)
+
+    async def keep(self, token: dict) -> None:
+        """Put ``token`` back after a login that failed: nothing was learnt
+        about it. As in `save_token`, a file that is not ours is not written."""
+        if await self.on_disk() == self.disk:
+            await self._write(token)
+        else:
+            self._unsaved = dict(token)
+
+    async def _write(self, token: dict) -> None:
         text = json.dumps(token, indent=2)
         loop = asyncio.get_running_loop()
         try:
@@ -240,7 +273,7 @@ class MiAccount(miservice.MiAccount):
         store.looked_at = status
         if not found or found == store.disk:
             return False
-        if not all(key in found for key in PASS_TOKEN_KEYS):
+        if not _is_login(found):
             return False  # half-copied, or not a login: keep what there is
         starting = store.disk is None and self.token is None
         store.adopt(found)
@@ -310,7 +343,7 @@ class MiAccount(miservice.MiAccount):
                 # about the tokens there were. (A token Xiaomi rejected is
                 # already gone at this point.)
                 self.token = before
-                await self.token_store.save_token(before)
+                await self.token_store.keep(before)
             if self.needs_person:
                 # Only a file that differs from all of these lifts the block.
                 seen = (*self._taken, before, await self.token_store.on_disk())
