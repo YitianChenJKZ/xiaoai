@@ -284,7 +284,8 @@ class SettingsTests(unittest.TestCase):
                 (typed.session_idle_minutes, typed.keywords), (3.0, ["嘿"])
             )
             for text in (
-                '{"admin_token": 1.5}',
+                '{"device_name": 1.5}',
+                '{"mi_did": ["12345"]}',
                 '{"max_tokens": "many"}',
                 "{broken",
             ):
@@ -300,6 +301,40 @@ class SettingsTests(unittest.TestCase):
                     self.assertEqual(loaded.admin_token, word)
                     self.assertIn("reads as a switch", loaded.admin_token_problem)
 
+    def test_an_admin_token_that_is_not_text_keeps_only_the_admin_page_off(self):
+        # A slip in this one setting must never stop the speaker, whatever
+        # was written; what is no token opens nothing and says why, without
+        # repeating what was written.
+        files = {
+            "xiaobrain.yaml": (
+                "admin_token: [home-2024-Secret]\n",
+                "admin_token: {home-2024-Secret}\n",
+                "admin_token: {home: 2024-Secret}\n",
+                "admin_token:\n  - home-2024-Secret\n",
+            ),
+            "xiaobrain.json": (
+                '{"admin_token": ["home-2024-Secret"]}',
+                '{"admin_token": {"home": "2024-Secret"}}',
+                '{"admin_token": 1.5}',
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, texts in files.items():
+                for text in texts:
+                    path = Path(tmp) / name
+                    path.write_text(text, encoding="utf-8")
+                    with self.subTest(text):
+                        loaded = Settings.load(path, env={})
+                        self.assertIn("is not text", loaded.admin_token_problem)
+                        self.assertNotIn("Secret", loaded.admin_token_problem)
+            # A whole number in JSON has one way to be written, and is a token.
+            path = Path(tmp) / "xiaobrain.json"
+            path.write_text('{"admin_token": 12345678}')
+            loaded = Settings.load(path, env={})
+            self.assertEqual(
+                (loaded.admin_token, loaded.admin_token_problem), ("12345678", "")
+            )
+
     def test_a_mistake_next_to_a_secret_does_not_print_it(self):
         # The message goes to a terminal, a container log or the journal.
         slips = {
@@ -309,8 +344,14 @@ class SettingsTests(unittest.TestCase):
             "admin_token: *home-2024-Secret\n": "line 1",
             "password: home: 2024-Secret\n": "line 1",
             # Text that YAML reads as a list or a mapping.
-            "admin_token: [home-2024-Secret]\n": "`admin_token`: expected text",
+            "password: [home-2024-Secret]\n": "`password`: expected text",
             "password: {home-2024-Secret}\n": "`password`: expected text",
+            # An anchor or a tag: YAML would take the value for something else
+            # (`&Home2024` alone is no password at all) without a word.
+            "password: &home-2024-Secret\n": "`password` starts with a character",
+            "password: &home 2024-Secret\n": "`password` starts with a character",
+            "admin_token: &home 2024-Secret\n": "`admin_token` starts with",
+            "api_key: !!str sk-ant-Secret\n": "`api_key` starts with a character",
             "api_key: [sk-ant-Secret, two]\n": "`api_key`: expected text",
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,6 +380,7 @@ class SettingsTests(unittest.TestCase):
             "https://",
             "http://[::1/v1",
             "https://gateway.example/v1\tpasted",
+            "https://gate way.example/v1",
         ):
             with self.subTest(bad):
                 with self.assertRaises(ValueError) as caught:
@@ -393,6 +435,26 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(
                     load(XIAOBRAIN_KEYWORDS=typed).keywords, ["请问", "请", "帮我"]
                 )
+        # The same slip in a file, where a Chinese keyboard also turns the
+        # commas of a YAML list into text.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "xiaobrain.yaml"
+            for typed in (
+                "keywords: 请问，请，帮我\n",
+                "keywords: 请问, 请, 帮我\n",
+                "keywords: [请问，请，帮我]\n",
+                "keywords: [请问, 请、帮我]\n",
+                "keywords:\n  - 请问\n  - 请，帮我\n",
+            ):
+                path.write_text("mode: keyword\n" + typed, encoding="utf-8")
+                with self.subTest(typed):
+                    self.assertEqual(
+                        Settings.load(path, env={}).keywords, ["请问", "请", "帮我"]
+                    )
+        self.assertEqual(
+            Settings(keywords="hey claude, ok claude").keywords,
+            ["hey claude", "ok claude"],
+        )
         # An empty variable means "not set", as an empty key in a file does.
         blank = load(
             XIAOBRAIN_CONTINUOUS="",
@@ -1233,8 +1295,8 @@ class EngineTests(Base):
             """小猪佩奇第三季 周杰伦 晴天 下一个故事 再来一个 换一个 下一个 继续
             来点说唱 说好不哭 讲不出再见 讲真的 告白气球 听妈妈的话 读你 背对背拥抱
             写给黄淮 海底小纵队 我要睡觉了 换个故事 来点好听的 十万个为什么 爸爸去哪儿
-            你怎么舍得我难过 有没有人告诉你 每日推荐 有什么好听的歌 今天有什么新闻
-            读书郎 说唱 推荐几首好听的歌""".split()
+            你怎么舍得我难过 有没有人告诉你 每日推荐 有什么好听的歌
+            读书郎 说唱 推荐几首好听的歌 读唐诗""".split()
         )
         left_alone += ["What a wonderful world", "How far I'll go", "Tell me why"]
         for text in left_alone:
@@ -1256,7 +1318,7 @@ class EngineTests(Base):
             """讲个故事 给我讲个睡前故事 讲一个关于恐龙的故事 再讲一个 说个笑话
             讲讲三国 说说你的看法 念首诗 背一首古诗 帮我写一首诗 写一首关于春天的诗
             告诉我一个冷知识 解释一下相对论 翻译一下你好 请给我讲个故事 你再讲一个
-            讲故事 给我讲故事 讲笑话 背古诗 读唐诗 讲睡前故事""".split()
+            讲故事 给我讲故事 讲笑话 背古诗 念唐诗 讲睡前故事 推荐一本书""".split()
         )
         for_the_model += ["tell me a story", "Explain black holes"]
         for text in for_the_model:
@@ -1279,7 +1341,7 @@ class EngineTests(Base):
         more = (
             "再来一首 下一首 换一首 上一首 再来一个 下一个 换一个 继续 再背一首".split()
         )
-        more += "下一章 下一集 再来一曲 换首别的 再讲一个 然后呢 再来一首。".split()
+        more += "再来一曲 换首别的 再讲一个 然后呢 再来一首。 换一首，".split()
         self.assertEqual(await routed("背一首古诗"), ROUTE_MODEL)
         for text in more:
             for plays in (False, True):
@@ -1287,7 +1349,10 @@ class EngineTests(Base):
                     self.assertEqual(await routed(text, plays), ROUTE_MODEL)
         self.assertEqual(len(llm.requests), 1 + 2 * len(more))
         # What is plainly the speaker's stays the speaker's, and ends this.
-        self.assertEqual(await routed("大一点"), ROUTE_NATIVE)
+        for text in ("下一集", "跳过", "重播", "大一点"):
+            self.assertEqual(await routed("背一首古诗"), ROUTE_MODEL)
+            with self.subTest(text, after="a poem"):
+                self.assertEqual(await routed(text), ROUTE_NATIVE)
         for text in ("再来一首", "下一首", "换一首"):
             with self.subTest(text, after="a command to the speaker"):
                 self.assertEqual(await routed(text, True), ROUTE_NATIVE)

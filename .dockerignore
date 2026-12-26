@@ -5,6 +5,6 @@
 .venv/
 **/xiaobrain-data/
 **/xiaobrain.yaml
-**/xiaobrain.json
+**/*.json
 **/*.env
 config/

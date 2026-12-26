@@ -26,7 +26,7 @@ MUTE_SECONDS = 8.0
 #: the like ask it for more, whatever the built-in assistant makes of the words.
 FOLLOW_UP_SECONDS = 60.0
 #: Marks at the end of an utterance that say nothing about who it is for.
-END_MARKS = "。！？.!?～~ "
+END_MARKS = "，。！？,.!?～~ "
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 ROUTE_MODEL = "model"

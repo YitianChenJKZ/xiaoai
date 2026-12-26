@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -362,6 +363,15 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bootstrap_token(token_file, cut))
         self.assertIn("stays in use", logged.output[0])
         self.assertEqual(token_file.read_text(), saved)
+        # A file that is there but holds no login (emptied by a full disk, cut
+        # short by hand) is no reason to skip the good secret the service has
+        # been given: it could not start from that file.
+        for content in ("", saved[: len(saved) // 2], '{"micoapi": ["a", "b"]}'):
+            with self.subTest(content=content[:20]):
+                token_file.write_text(content)
+                self.assertTrue(bootstrap_token(token_file, secret))
+                self.assertEqual(json.loads(token_file.read_text()), json.loads(saved))
+        self.assertFalse(bootstrap_token(token_file, secret))
         with patch.dict(os.environ, {"XIAOBRAIN_MI_TOKEN": cut}):
             with self.assertLogs("xiaobrain.speaker", "WARNING"):
                 host = Household(
@@ -498,6 +508,29 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)  # several more listening cycles
         failed = [kind for kind, _ in self.cloud.events].count("login-failed")
         self.assertEqual(failed, 1)
+
+    async def test_the_same_dead_file_copied_again_costs_nothing(self):
+        # A host that cannot renew, with a login whose tokens have run out.
+        # A request to the speaker has its token rejected, so the host takes
+        # that token out of the file. The owner (or a sync job) copies the
+        # very same file there again and again: it differs from what the
+        # host has written, but it brings nothing, and is no reason to ask
+        # Xiaomi for a login once more.
+        host, host_token, good, _ = await self.working_host_that_cannot_renew()
+        self.cloud.expire_service_tokens()
+        self.assertFalse(await self.speaks(host, "第一句"))
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        self.assertNotIn("micoapi", json.loads(host_token.read_text()))
+        requests = self.cloud.login_requests
+        for _ in range(3):
+            host_token.write_text(good)
+            self.assertFalse(await self.speaks(host, "还是不行"))
+            await asyncio.sleep(0.1)  # some listening cycles
+            self.assertIn("xiaobrain login", host.speaker.describe()["last_error"])
+        self.assertEqual(self.cloud.login_requests, requests)
+        self.assertEqual(host.speaker.account.taken_up, 1)
 
     async def test_a_new_token_file_is_picked_up_without_a_restart(self):
         server = await self.model_server(FakeAnthropic)
@@ -659,6 +692,139 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.cloud.passtoken_logins, renewals)
         self.assertEqual(host.speaker.last_error, "")
         self.assertEqual(self.cloud.password_logins, 2)  # both made at home
+
+    async def working_host_that_cannot_renew(self):
+        """A host on a network Xiaomi renews no login from, hearing on a good
+        file; also an older export of the same login, whose tokens are dead."""
+        self.cloud.distrusted_networks.add("datacentre")
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        older = (self.data / "mi.token").read_text()
+        self.cloud.expire_service_tokens()
+        await self.log_in_at_home(laptop)
+        good = (self.data / "mi.token").read_text()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text(good)
+        host = Household(
+            self,
+            self.cloud,
+            server,
+            "claude",
+            host_data,
+            network="datacentre",
+            account="",
+            password="",
+        )
+        await host.start()
+        await host.say_to_speaker("给我讲个笑话")
+        return host, host_token, good, older
+
+    async def test_the_right_file_put_back_after_a_wrong_one_is_used(self):
+        # By mistake the owner copies an older export of the login over the
+        # good one. A token file is trusted, so the service is deaf until the
+        # owner, told by the status, puts the right file back. That file is
+        # what the service had before, and Xiaomi was never asked about it
+        # again: it must be used all the same, and must stay whole when a
+        # request goes out before the poll has looked at the file.
+        host, host_token, good, older = await self.working_host_that_cannot_renew()
+        requests = self.cloud.login_requests
+        host_token.write_text(older)
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        with self.assertRaises(Exception):
+            await host.speaker.wake()  # the other service's token is old too
+        host_token.write_text(good)
+        self.assertTrue(await host.speaker.say("能听到吗"))
+        self.assertEqual(json.loads(host_token.read_text()), json.loads(good))
+        said, events = len(self.cloud.spoken), len(self.cloud.events)
+        await host.say_to_speaker("再讲个笑话")
+        self.assertEqual(len(self.cloud.spoken), said + 1)
+        # The microphone was re-opened too: both services work again.
+        self.assertIn("action", [kind for kind, _ in self.cloud.events[events:]])
+        self.assertEqual(host.speaker.account.needs_person, "")
+        self.assertEqual(host.speaker.last_error, "")
+        # One refused renewal for the wrong file, none for the right one.
+        self.assertEqual(self.cloud.login_requests, requests + 1)
+        # The wrong file once more. Xiaomi has rejected both of its tokens
+        # by now, and such a token never replaces one that is held: nothing
+        # is taken from it, the service goes on, and the file is brought
+        # back in line with the login that works.
+        host_token.write_text(older)
+        said = len(self.cloud.spoken)
+        await host.say_to_speaker("最后讲个笑话")
+        self.assertEqual(len(self.cloud.spoken), said + 1)
+        self.assertEqual(json.loads(host_token.read_text()), json.loads(good))
+        self.assertEqual(self.cloud.login_requests, requests + 1)
+
+    async def test_a_refused_token_put_there_again_gets_another_try(self):
+        # One answer that looks like a refusal costs a request to the speaker
+        # its token (the upstream client drops it and logs in again), and
+        # this host cannot renew. The owner copies the very same file once
+        # more: the token in it is fine, and must not be left out as one
+        # that Xiaomi has rejected.
+        host, host_token, good, _ = await self.working_host_that_cannot_renew()
+        key = ("POST", "api2.mina.mi.com", "/remote/ubus")
+        real = self.cloud._routes[key]
+        odd = [web.HTTPUnauthorized(text="Unauthorized")]
+
+        async def once(request):
+            if odd:
+                raise odd.pop()
+            return await real(request)
+
+        self.cloud._routes[key] = once
+        self.assertFalse(await self.speaks(host, "第一句"))
+        self.assertNotIn("micoapi", json.loads(host_token.read_text()))
+        requests = self.cloud.login_requests
+        host_token.write_text(good)
+        self.assertTrue(await self.speaks(host, "第二句"))
+        said = len(self.cloud.spoken)
+        await host.say_to_speaker("再讲个笑话")
+        self.assertEqual(len(self.cloud.spoken), said + 1)
+        self.assertEqual(json.loads(host_token.read_text()), json.loads(good))
+        self.assertEqual(self.cloud.login_requests, requests)
+
+    async def speaks(self, host, text: str) -> bool:
+        try:
+            return await host.speaker.say(text)
+        except Exception:
+            return False
+
+    async def test_hearing_does_not_wait_for_a_slow_call_to_the_speaker(self):
+        # The poll looks at the token file first. That look must not queue
+        # behind a request that is under way, or a talk-over is noticed only
+        # when the speaker has answered the call.
+        server = await self.model_server(FakeAnthropic)
+        home = Household(self, self.cloud, server, "claude", self.data)
+        await home.start()
+        polls = lambda: [k for k, _ in self.cloud.events].count("conversation-poll")
+        account = home.speaker.account
+        async with account._exclusive():  # a call to the speaker that hangs
+            before = polls()
+            await asyncio.sleep(0.3)
+            during = polls() - before
+        self.assertGreater(during, 5)
+
+    async def test_a_changed_owner_of_the_token_file_is_a_change(self):
+        # Copied as another user, the file cannot be read; then its owner or
+        # mode is corrected, which changes neither its size nor its time.
+        store = KeepingTokenStore(str(self.data / "mi.token"))
+        self.data.mkdir(parents=True, exist_ok=True)
+        token_file = Path(store.token_path)
+        token_file.write_text("{}")
+        os.chmod(token_file, 0o600)
+        before = store.status()
+        stamp = token_file.stat()
+        os.chmod(token_file, 0o640)
+        os.utime(token_file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(token_file.stat().st_mtime_ns, stamp.st_mtime_ns)
+        self.assertNotEqual(store.status(), before)
 
     async def test_a_copied_token_survives_a_request_made_before_it_was_noticed(self):
         # The owner copies the new file and at once presses "Say it on the
@@ -1418,6 +1584,10 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def as_after_a_good_poll(self, speaker):
+        speaker._failures = speaker._refusals = 0
+        speaker._renew_tried = False
+
     async def test_waits_for_each_kind_of_failure(self):
         speaker, cloud = self.speaker, self.cloud
         logins = len(cloud.login_device_ids)
@@ -1433,7 +1603,7 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cloud.login_device_ids), logins + 1)
 
         # A refused token: renewed at once, no wait, once per run of failures.
-        speaker._failures, speaker._renew_tried = 0, False
+        self.as_after_a_good_poll(speaker)
         self.sleeps.clear()
         await speaker._recover(LoginRejected("HTTP 401"))
         self.assertEqual(self.sleeps, [])
@@ -1445,7 +1615,7 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         # A renewal that got no answer says nothing about the login, so the
         # next refused poll tries again after the ordinary short wait, not at
         # the twentieth failure, minutes later.
-        speaker._failures, speaker._renew_tried = 0, False
+        self.as_after_a_good_poll(speaker)
         self.sleeps.clear()
         restore = break_network(speaker)
         with self.assertLogs("xiaobrain.speaker", "WARNING"):
@@ -1457,18 +1627,29 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sleeps, [2.0])  # renewed: poll again at once
         self.assertEqual(len(cloud.login_device_ids), logins + 3)
 
-        # A login only a person can fix: a calm minute, and Xiaomi is not asked.
+        # A login only a person can fix: a calm minute, and Xiaomi is not
+        # asked again. The first refusal alone is not taken for that: on a
+        # host that cannot renew, the token it has may be fine and the answer
+        # an odd one, so the next poll comes after the ordinary short wait.
         cloud.password = "changed-elsewhere"
         cloud.expire_pass_tokens()
-        speaker._failures, speaker._renew_tried = 0, False
+        self.as_after_a_good_poll(speaker)
         self.sleeps.clear()
         events = len(cloud.events)
         for _ in range(3):
             await speaker._recover(LoginRejected("HTTP 401"))
-        self.assertEqual(self.sleeps, [60.0, 60.0, 60.0])
+        self.assertEqual(self.sleeps, [2.0, 60.0, 60.0])
         self.assertIn("rejected the account or password", speaker.last_error)
         kinds = [kind for kind, _ in cloud.events[events:]]
         self.assertEqual(kinds, ["login-failed"])
+        # What counts is refusals: an error of another kind just before one
+        # odd answer does not make it the second.
+        self.as_after_a_good_poll(speaker)
+        self.sleeps.clear()
+        await speaker._recover(SpeakerError("conversation API answered HTTP 502"))
+        await speaker._recover(LoginRejected("HTTP 403"))
+        self.assertEqual(self.sleeps, [2.0, 4.0])
+        self.assertEqual(len(cloud.events), events + 1)
 
     async def test_token_survives_a_place_it_cannot_be_replaced(self):
         store = KeepingTokenStore(str(Path(self.tmp.name) / "mi.token"))
@@ -1509,6 +1690,101 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         handmade.rejected = "micoapi"
         await handmade.save_token()
         self.assertEqual(Path(handmade.token_path).read_text(), made_up)
+
+    async def test_a_full_disk_does_not_empty_the_token_file(self):
+        # Where the file cannot be replaced it is written in place, which
+        # empties it first. With no room left that would end as an empty
+        # file: the login that is there stays, and the new one lives on in
+        # memory until there is room.
+        path = Path(self.tmp.name) / "full" / "mi.token"
+        path.parent.mkdir()
+        store = KeepingTokenStore(str(path))
+        token = {"deviceId": "D", "userId": 1, "passToken": "P", "micoapi": ["s", "t"]}
+        await store.save_token(token)
+        on_disk = path.read_text()
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with (
+            patch("xiaobrain.speaker.xiaomi.os.replace", side_effect=full),
+            self.assertLogs("xiaobrain.speaker", "WARNING"),
+        ):
+            await store.save_token({**token, "micoapi": ["s", "renewed"]})
+        self.assertEqual(path.read_text(), on_disk)
+        self.assertEqual((await store.load_token())["micoapi"], ["s", "renewed"])
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    async def test_the_store_writes_an_older_token_only_over_its_own_file(self):
+        path = Path(self.tmp.name) / "copied-over.token"
+        store = KeepingTokenStore(str(path))
+        ours = {"deviceId": "D", "userId": 1, "passToken": "P", "micoapi": ["s", "t"]}
+        await store.save_token(ours)
+        theirs = {**ours, "passToken": "copied-here", "micoapi": ["s", "fresh"]}
+        path.write_text(json.dumps(theirs))  # the owner copies a login here
+        # What a rejected request, or a login that failed, makes the store
+        # write must not replace it; the login goes on from memory, with its
+        # identity, and the upstream client is not handed the unseen file.
+        store.holding, store.rejected = dict(ours), "micoapi"
+        await store.save_token()
+        self.assertEqual(json.loads(path.read_text()), theirs)
+        self.assertEqual(
+            await store.load_token(), {"deviceId": "D", "userId": 1, "passToken": "P"}
+        )
+        store.holding, store.rejected = dict(ours), None
+        await store.save_token()  # as the upstream client does when a login fails
+        self.assertEqual(json.loads(path.read_text()), theirs)
+        self.assertEqual(
+            await store.load_token(), {"deviceId": "D", "userId": 1, "passToken": "P"}
+        )
+        await store.keep(ours)  # the tokens there were, put back
+        self.assertEqual(json.loads(path.read_text()), theirs)
+        self.assertEqual(await store.load_token(), ours)
+        # Until the account has taken the file up, memory is what counts:
+        # also when nothing is kept aside, the file is not read as ours.
+        store.kept = None
+        self.assertEqual(await store.load_token(), store.disk)
+        self.assertNotEqual(store.disk, theirs)
+        # A login that succeeded is always written.
+        renewed = {**ours, "micoapi": ["s", "renewed"]}
+        await store.save_token(renewed)
+        self.assertEqual(json.loads(path.read_text()), renewed)
+
+    def test_how_a_service_token_comes_to_count_as_dead(self):
+        store = KeepingTokenStore(str(Path(self.tmp.name) / "unused.token"))
+        token = ("ssecurity", "service-token")
+        # The conversation API refusing it once may be an odd answer.
+        self.assertFalse(store.refused("micoapi", token))
+        self.assertFalse(store.is_dead("micoapi", token))
+        # Twice with no good poll in between, and it is dead.
+        self.assertTrue(store.refused("micoapi", token))
+        self.assertTrue(store.is_dead("micoapi", list(token)))  # as a file holds it
+        # A token that works after all is cleared, and starts from nothing.
+        store.proven("micoapi", token)
+        self.assertFalse(store.is_dead("micoapi", token))
+        self.assertFalse(store.refused("micoapi", token))
+        store.proven("micoapi", token)
+        self.assertFalse(store.refused("micoapi", token))
+        # A 401 for a request of the upstream client leaves no doubt.
+        self.assertTrue(store.refused("xiaomiio", token, final=True))
+        self.assertFalse(store.is_dead("micoapi", ("ssecurity", "another")))
+
+    async def test_a_late_refusal_says_nothing_about_the_token_held_now(self):
+        # The poll was sent with one token and refused; by the time that is
+        # dealt with, a token file has been taken up, or a request to the
+        # speaker has renewed the login.
+        speaker = self.speaker
+        account, store = speaker.account, speaker.account.token_store
+        was = account.held["micoapi"]
+        account.token = {**account.held, "micoapi": ("ssecurity", "newer")}
+        late = LoginRejected("HTTP 401")
+        late.token = ("", was[1])
+        logins = len(self.cloud.login_device_ids)
+        await speaker._recover(late)
+        self.assertEqual(self.sleeps, [])  # polled again at once
+        self.assertEqual((speaker._failures, speaker._refusals), (0, 0))
+        self.assertEqual(store.doubted.get("micoapi", []), [])
+        self.assertEqual(len(self.cloud.login_device_ids), logins)
+        # A refusal of the one that is held counts against it.
+        self.assertTrue(account.token_refused("micoapi", ("", "newer")))
+        self.assertEqual(store.doubted["micoapi"], [["ssecurity", "newer"]])
 
 
 class CheckCommand(unittest.IsolatedAsyncioTestCase):

@@ -4,8 +4,11 @@ Collected in the third review round by a reviewer and, independently, by the
 reviewer who checked those findings (the last two groups were written after
 the patterns, to see what they do to phrases they were not written for).
 The fourth round added a household's list (devices, music, alarms, weather;
-questions that only mention them; cooking; children) and a few dozen written
-after the patterns once more.
+questions that only mention them; cooking; children), a few dozen written
+after the patterns once more, the second reviewer's own two lists, and the
+commands that reviewer showed a careless fix would have taken from the speaker.
+One phrase was left out on purpose: "打开窗户睡觉好不好" has the shape of the
+command "把窗户打开好不好" and stays with the speaker.
 `EngineTests.test_routing_of_collected_phrases` runs them all. A phrase that
 has to move from one list to the other is a decision: say why in the commit.
 """
@@ -263,6 +266,102 @@ LATER_FOR_THE_MODEL = """
     今天空气不好能跑步吗
 """.split()
 
+# For the speaker: devices, volume, media, ways to say stop, alarms, weather.
+SECOND_REVIEWER_FOR_THE_SPEAKER = """
+    打开窗帘 关窗帘 窗帘关一半 把空调调到制冷 空调制热模式 开始扫地 关掉热水器
+    把灯调成暖光 灯调成白色 调高空调温度 打开卧室空调 卧室空调开到二十六度
+    关闭客厅电视 开主灯 关夜灯 打开台灯 把台灯关了 插座关掉 打开净化器
+    加湿器开大一点 把电视声音调大 空调风速调大 帮我把卧室的灯关了 灯太亮了调暗点
+    空调开低一点 把空调关了吧 关一下电视 电视关了吧 全部关掉 把所有灯都关掉
+    打开厨房的灯 关掉走廊灯 开空调 空调二十六度 亮度调到最低 再大声一点
+    声音再小一点 音量最小 调低音量 把音量调高一点 音量调到百分之五十 小声点
+    大声一点 音量减小 音量增大 声音太小了 声音调到最大 音量小点 你声音太大了
+    放首周杰伦的歌 我想听儿歌 来一首摇滚 放点摇篮曲 播放我收藏的歌 播放下一首歌
+    快退十秒 停止播放 关闭音乐 关掉音乐 接着播 放个白噪音 播放雨声 播放西游记
+    听一下新闻 播报新闻 播放早间新闻 播放交通广播 给我唱首歌 你唱首歌吧 播放
+    放一首摇篮曲 换下一首 下一首歌曲 从头开始 再放一遍这首歌 这首歌再来一遍
+    播放周深的歌 我要听相声 放点轻松的音乐 来首粤语歌 播放睡眠音乐 播放钢琴曲
+    别说话 别吵了 安静点 停下 停一停 先暂停 暂停播放吧 别说了吧 不要说了
+    不要放了 别播了 停止 别唱了 定一个明早七点的闹钟 帮我设一个十分钟的倒计时
+    六点半叫我起床 关闭闹钟 查看闹钟 三分钟后叫我 提醒我明天交电费 删除闹钟
+    设个七点半的闹钟 二十分钟后提醒我收衣服 明早六点叫醒我 定时二十分钟
+    今天天气如何 上海天气 后天天气预报 这周末天气怎么样 今天最高气温多少
+    现在下雨了吗 明天冷不冷 今天会下雪吗 明天气温多少 今天下雨吗 明天热吗
+    外面下雨了吗 明天有雨吗 查一下明天的天气 今天穿什么合适
+""".split()
+
+# For the speaker; written after that reviewer's own pattern changes.
+SECOND_BATCH_FOR_THE_SPEAKER = """
+    把客厅窗帘拉开 窗帘拉上一半 空调除湿 空调调成自动模式 风扇开二档
+    扫地机器人开始工作 让机器人去拖地 小点声说话 你大声一点 再大点声 先别说了
+    你别说了 好了停下 可以停了 把歌关了 关掉广播 广播关了 收藏 再播一遍这首歌
+    这首再来一遍 循环播放这首歌 今天有啥新闻 最近有什么新闻 明天要加衣服吗
+    空气怎么样 温度调到二十六度 亮度调到百分之五十 都关掉 把灯都关了
+    所有的灯都打开 我要开空调 灯开一下 太小声了 音量开到最大
+""".split()
+
+# For the speaker: reminders, questions about its own alarms, and commands
+# with a time, a room or a rough number in them.
+STILL_COMMANDS = """
+    明天早上提醒我一下交电费 一会儿提醒我一下关火 记得提醒我一下
+    明天提醒我一下开会 闹钟怎么关 怎么取消闹钟 闹钟怎么设置 谁定的闹钟
+    我的闹钟为什么没响 把这几个灯都关了 过几分钟把灯关了 十分钟后把空调关了好吗
+    半小时后把空调关了可以吗 睡觉前帮我把灯关了好吗 前厅的灯关了吗 后院的灯开着吗
+    把后院的灯关了好吗 前厅的灯亮一点好吗 温度调高一点可以吗 温度高一点好吗
+    把温度调低一点好吗 卧室温度高一点好吗 来几首儿歌 把空调调到二十几度
+    十几分钟后关灯
+""".split()
+
+# For the model: knowledge, cooking, questions about things, small talk.
+SECOND_REVIEWER_FOR_THE_MODEL = """
+    为什么月亮会跟着我走 一加一等于几 帮我出一道数学题 给我讲个冷笑话
+    讲一个三只小猪的故事 你觉得我应该学钢琴还是小提琴 今天晚饭吃什么好 长城有多长
+    太阳离我们有多远 鲸鱼是鱼吗 世界上最高的山是哪座 李白是哪个朝代的
+    帮我背一下九九乘法表 英语的苹果怎么说 光速是多少 什么是黑洞 恐龙和鸟有关系吗
+    讲讲孙悟空 给我出个谜语 我们来玩词语接龙 西红柿炒蛋怎么做 蒸鱼要蒸多久
+    把鸡蛋打散以后放多少水 水开了以后放面条吗 我把火关了 肉要腌多久
+    炖排骨要放什么调料 面粉和水的比例是多少 蛋糕为什么会塌 先放盐还是先放糖
+    关了灯以后为什么看不见 开灯睡觉对身体好吗 小孩子一天看多久电视合适
+    电视看多了会近视吗 空调吹多了会感冒吗 空调开多少度合适 夏天空调开几度最舒服
+    风扇和空调哪个省电 音乐可以胎教吗 听音乐能帮助睡眠吗 没有闹钟古人怎么起床
+    天气预报准不准 下雨天为什么会打雷 下雪的时候为什么不冷
+    明天下雨的话我们去哪里玩 外面下雨了我没带伞怎么办 计时器的原理是什么
+    播放器哪个好用 打开冰箱门为什么会有白气 关上门以后还能听到声音吗
+    开着灯睡觉会长不高吗 放风筝要多大的风 放鞭炮的由来 放暑假我们去哪玩
+    放烟花好看吗 放风筝的线断了 灯是谁发明的 电视是怎么工作的 窗帘用什么颜色好看
+    音箱为什么会响 睡觉前要把空调关了吗 出门前要把灯关了吗
+    帮我想一个提醒我喝水的办法 声音是什么 大声说话对嗓子不好吗 关灯以后怕黑怎么办
+    热水器一直开着费电吗 加湿器对身体好吗 天气冷了要多穿衣服吗 我回来了 我饿了
+    我今天考了一百分 早上好 谢谢你 你真聪明 妈妈说我该睡觉了 明天我要去春游
+    今天好冷啊 我们聊聊天 你在干什么 我想听你讲故事 来个脑筋急转弯 你会背唐诗吗
+    陪我说说话 今天过得怎么样 唱歌跑调怎么办 听力不好怎么办 来不及了怎么办
+    我睡不着
+""".split()
+
+# For the model; written after that reviewer's own pattern changes.
+SECOND_BATCH_FOR_THE_MODEL = """
+    安静的时候适合做什么 怎么让孩子安静下来 停车场在哪 别吵架的方法
+    收藏邮票有什么意义 循环小数是什么 窗帘怎么洗 扫地的时候要先洒水吗
+    关机和休眠有什么区别 空气是由什么组成的 空气炸锅怎么用 风是怎么形成的
+    今天风扇坏了 穿什么颜色显白 明天面试穿什么好 新闻联播几点开始 新闻是什么意思
+    我今天扫地了 音乐停了以后做什么 静音模式是什么 今天降温了要注意什么
+    讲故事有什么技巧 你讲故事真好听 背古诗有什么用 推荐一下好看的电影
+    全部关掉会不会省电 空调的制冷模式和除湿模式有什么区别 风扇为什么会摇头
+    窗帘拉上以后房间为什么暗 关机是什么意思 停一停想一想是什么意思 收藏有什么用
+    倒退是什么意思 亮度的单位是什么 温度调到多少合适 风速是怎么测量的
+    闹钟的原理是什么 倒计时是谁发明的 闹钟是什么时候发明的 安静的英文怎么说
+    别说话的英语怎么说 大声说话算不算不礼貌 小声说话有什么好处 新闻是怎么写出来的
+    今天有什么好玩的 最近有什么好看的电影 我先暂停一下游戏 重启电脑有什么用
+    把这句话的意思讲一下 所有的问题都有答案吗
+""".split()
+
+# For the model: what to do, and what merely sounds like the weather.
+STILL_QUESTIONS = """
+    这周我们去看风景 今天穿越剧更新了吗 明天我要穿新衣服 出门要把电视关了吗
+    打雷时要把电视关掉吗 该把空调关了吗 应该把灯关了吗 空调开几度
+    空调调到几度合适
+""".split()
+
 NATIVE = (
     TITLES_AND_POLITE_COMMANDS
     + WHAT_IS_PLAYING
@@ -273,6 +372,9 @@ NATIVE = (
     + ALARMS
     + WEATHER
     + LATER_FOR_THE_SPEAKER
+    + SECOND_REVIEWER_FOR_THE_SPEAKER
+    + SECOND_BATCH_FOR_THE_SPEAKER
+    + STILL_COMMANDS
 )
 MODEL = (
     COOKING_AND_SMALL_TALK
@@ -282,4 +384,7 @@ MODEL = (
     + COOKING
     + CHILDREN_AND_SMALL_TALK
     + LATER_FOR_THE_MODEL
+    + SECOND_REVIEWER_FOR_THE_MODEL
+    + SECOND_BATCH_FOR_THE_MODEL
+    + STILL_QUESTIONS
 )

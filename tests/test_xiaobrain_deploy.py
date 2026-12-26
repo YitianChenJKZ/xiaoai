@@ -468,5 +468,32 @@ class StartScript(unittest.TestCase):
         self.assertEqual(sum(int(w) for w in waits if w != "sleep"), 180)
 
 
+class BuildContext(unittest.TestCase):
+    """`fly deploy` and older Docker builders upload the whole directory, and
+    the root Dockerfile copies all of it into the image."""
+
+    def test_local_secrets_stay_out_of_every_build(self):
+        ignored = {
+            line.strip()
+            for line in (ROOT / ".dockerignore").read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        # Unlike in .gitignore, a pattern without **/ covers the top directory
+        # only: `deploy/xiaobrain.env` and `deploy/xiaobrain-data/` are where
+        # the Compose example puts the keys and the Xiaomi login.
+        for pattern in (
+            ".venv/",
+            "**/xiaobrain-data/",
+            "**/xiaobrain.yaml",
+            "**/*.json",
+            "**/*.env",
+        ):
+            self.assertIn(pattern, ignored)
+        # Nothing an image is built from is caught by them.
+        for needed in ("deploy/requirements.txt", "pyproject.toml", "pdm.lock"):
+            self.assertTrue((ROOT / needed).is_file(), needed)
+            self.assertFalse(needed.endswith((".json", ".env", ".yaml")), needed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,6 +195,11 @@ page status says so; run `xiaobrain login --export` at home again (it asks for
 the password when the saved login has expired) and update the secret. The new
 secret replaces the old token at the next start.
 
+Where you can reach the data directory, copying a new `mi.token` over the old
+one does the same without a restart: the service notices the file within a
+second and uses it. The file you put there is trusted, so an older copy put
+there by mistake stops the service from hearing until the right one is back.
+
 The host must stay on, because the service polls for speech all the time. The
 examples are configured that way.
 
@@ -204,11 +209,14 @@ All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
 environment; the environment wins over the file, and an empty variable counts
 as not set. A list setting in the environment is a JSON array or one item per
-line (`keywords` may also be separated by commas, `,` `，` or `、`); a value
-that starts with `[` is always read as a JSON array. In a YAML file a number
-stays as it was typed (`mi_did: 0612` is the text `0612`). Put a value in
-quotes when it contains ` #`, which would start a comment; for a password, a
-key or a token the program refuses a `#` after the value instead of guessing.
+line; a value that starts with `[` is always read as a JSON array. `keywords`
+may also be written on one line with commas between them (`,` `，` or `、`), in
+the environment and in a file. In a YAML file a number stays as it was typed
+(`mi_did: 0612` is the text `0612`). Put a value in quotes when it contains
+` #`, which would start a comment, or starts with a character such as `&`,
+`!`, `*`, `@`, `[` or `{`; for a password, a key or a token the program
+refuses a `#` after the value, and a `&` or `!` in front of it, instead of
+guessing.
 
 To see what all of that adds up to, with secrets hidden:
 

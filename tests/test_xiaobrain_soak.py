@@ -7,6 +7,13 @@ Each evening is a seeded sequence of questions, talk-overs, device commands,
 refusals, model errors, replies with nothing to say, things the speaker plays by
 itself, expired tokens and network blips. After every step and at the end the things that must always hold are
 checked. ``XIAOBRAIN_SOAK_SEEDS`` and ``XIAOBRAIN_SOAK_STEPS`` set its length.
+
+`LoginHistories` does the same for the Xiaomi login alone: seeded histories of
+service tokens running out, the saved login being voided, odd answers, and
+token files copied whole, half, by hand or by mistake, on hosts that can and
+cannot renew a login. ``XIAOBRAIN_SOAK_HISTORIES`` sets how many (default 150).
+Run it after any change to the token handling in ``speaker/xiaomi.py``: every
+rule there was once broken in a way only such a history showed.
 """
 
 from __future__ import annotations
@@ -20,9 +27,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from aiohttp import web
 from fakes.llm import FakeAnthropic, FakeOpenAI
-from fakes.micloud import FakeMiCloud
-from test_xiaobrain_e2e import Household, break_network, is_extraction, isolate
+from fakes.micloud import ACCOUNT, FakeMiCloud
+from test_xiaobrain_e2e import (
+    Household,
+    break_network,
+    is_extraction,
+    isolate,
+    script_history,
+)
+
+from xiaobrain.config import Settings
+from xiaobrain.speaker.xiaomi import XiaomiSpeaker, _is_login
 
 QUESTIONS = [
     "给我讲个笑话",
@@ -212,6 +229,296 @@ class Evenings(unittest.IsolatedAsyncioTestCase):
             for seed in range(seeds):
                 with self.subTest(provider=provider, seed=seed):
                     self.assertEqual(await self.evening(provider, seed, steps), [])
+
+
+#: What can happen to a host's login, and how often.
+LOGIN_EVENTS = {
+    "hear": 3,
+    "say": 3,
+    "wake": 3,
+    "micoapi runs out": 2,
+    "xiaomiio runs out": 2,
+    "all service tokens run out": 1,
+    "saved login voided": 2,
+    "odd answers": 4,
+    "new login copied": 2,
+    "older file copied": 2,
+    "same file copied again": 1,
+    "file deleted": 1,
+    "hand-made file": 1,
+    "half-copied file": 1,
+}
+
+
+@unittest.skipUnless(os.environ.get("XIAOBRAIN_SOAK"), "set XIAOBRAIN_SOAK=1 to run")
+class LoginHistories(unittest.IsolatedAsyncioTestCase):
+    """What must hold for a host's Xiaomi login, whatever happens to it.
+
+    After every step:
+
+    * Xiaomi is never asked for a login as a device other than the ones the
+      owner logged in with;
+    * a host whose login needs a person does not ask again, unless another
+      token file has arrived since;
+    * a host that can renew its login (it has the password, or sits where
+      Xiaomi renews the saved login) hears, speaks and wakes the speaker;
+    * a login the owner put in the file stays there, and no service token of
+      it that Xiaomi still accepts goes missing from the file unless the host
+      has renewed it;
+    * when the hearing token of that login is one Xiaomi accepts, the host
+      hears.
+
+    And at the end, once the owner puts a fresh, complete login there, the
+    host hears, speaks and re-opens the microphone.
+    """
+
+    async def history(self, seed: int) -> tuple[list[str], list[str]]:
+        cloud = FakeMiCloud()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                return await self.lived(random.Random(seed), cloud, Path(tmp))
+            finally:
+                await cloud.stop()
+
+    async def lived(self, rng, cloud, tmp: Path) -> tuple[list[str], list[str]]:
+        home, there = tmp / "home", tmp / "host"
+        there.mkdir()
+        asked: list[tuple[str, str]] = []  # who asked for a login, as which device
+        handle = cloud._handle
+
+        async def noting(request):
+            if request.url.host == ACCOUNT:
+                who = request.headers.get("X-Who", "home")
+                asked.append((who, request.cookies.get("deviceId", "?")))
+            return await handle(request)
+
+        cloud._handle = noting  # before start(), which routes to it
+        await cloud.start()
+        told: list[str] = []
+        problems: list[str] = []
+        devices: set[str] = set()
+        exports: list[str] = []
+        #: The service tokens of every login made at home, as a file holds them.
+        owners_tokens: dict[str, list] = {"micoapi": [], "xiaomiio": []}
+
+        async def log_in_at_home() -> dict:
+            """`xiaobrain login` on the owner's computer: both services."""
+            settings = Settings(
+                account=cloud.username, password=cloud.password, data_dir=str(home)
+            )
+            speaker = XiaomiSpeaker(settings, session=cloud.session())
+            await speaker.connect()
+            assert await speaker.login(), "the login at home failed"
+            text = (home / "mi.token").read_text()
+            exports.append(text)
+            token = json.loads(text)
+            devices.add(token["deviceId"])
+            for service, tokens in owners_tokens.items():
+                tokens.append(token[service])
+            return token
+
+        token_file = there / "mi.token"
+        #: The last thing the owner put in the file, when it was a login.
+        put_there: dict | None = None
+
+        def put(text: str) -> None:
+            nonlocal put_there
+            if rng.random() < 0.5:
+                token_file.write_text(text)  # in place, as cp and scp do
+            else:
+                incoming = there / "incoming"
+                incoming.write_text(text)
+                os.replace(incoming, token_file)  # as rsync and docker cp do
+            try:
+                put_there = json.loads(text)
+            except ValueError:
+                put_there = None
+            if not _is_login(put_there):
+                put_there = None
+
+        def delete() -> None:
+            nonlocal put_there
+            token_file.unlink(missing_ok=True)
+            put_there = None
+
+        async def copy_new_login() -> dict:
+            token = await log_in_at_home()
+            put(exports[-1])
+            return token
+
+        await log_in_at_home()
+        put(exports[-1])
+        network = rng.choice(["", "datacentre"])  # one Xiaomi renews nothing from
+        password = rng.choice(["", cloud.password, "wrong-password"])
+        if network:
+            cloud.distrusted_networks.add(network)
+        told.append(f"network {network or 'like home'}, password {password or 'none'}")
+        settings = Settings(
+            account=cloud.username if password else "",
+            password=password,
+            data_dir=str(there),
+            poll_interval=0.01,
+        )
+        headers = {"X-Who": "host"} | ({"X-Network": network} if network else {})
+        host = XiaomiSpeaker(settings, session=cloud.session(headers=headers))
+        host.pace = host.backoff = 0.0
+        await host.start()
+
+        async def hears(text: str = "") -> bool:
+            text = text or f"问题{rng.random()}"
+            cloud.hear(text, answer="")
+
+            async def listening() -> bool:
+                while (await host.listen()).text != text:
+                    pass
+                return True
+
+            try:
+                return await asyncio.wait_for(listening(), 0.5)
+            except TimeoutError:
+                return False
+
+        async def works(call) -> bool:
+            try:
+                await call()
+            except Exception:
+                return False
+            return True
+
+        def accepted(token: dict | None, service: str) -> bool:
+            """Whether Xiaomi takes this login's token for ``service``."""
+            pair = (token or {}).get(service)
+            grant = pair and cloud._grants.get((str(token["userId"]), pair[1]))
+            return bool(grant) and grant[0] == service
+
+        def run_out(service: str) -> None:
+            # By age: no token for this service that exists now outlives it.
+            for key, grant in list(cloud._grants.items()):
+                if grant[0] == service:
+                    del cloud._grants[key]
+
+        def can_renew() -> bool:
+            if password == cloud.password:
+                return True
+            login = put_there or host.account.held or {}
+            saved = (str(login.get("userId")), login.get("passToken"))
+            return not network and saved in cloud._logins
+
+        last_put = exports[-1]
+
+        def put_again() -> None:
+            put(last_put)
+
+        def odd_answers() -> None:
+            # A hiccup of the conversation API: the next poll or two get an
+            # answer that looks like a refusal, or is none at all.
+            kinds = (
+                lambda: web.Response(status=403, text="Forbidden"),
+                lambda: web.Response(
+                    text="<html>busy</html>", content_type="text/html"
+                ),
+                lambda: web.Response(status=502),
+            )
+            script_history(
+                cloud, *(rng.choice(kinds)() for _ in range(rng.randint(1, 2)))
+            )
+
+        actions = {
+            "hear": hears,
+            "say": lambda: works(lambda: host.say("你好")),
+            "wake": lambda: works(host.wake),
+            "micoapi runs out": lambda: run_out("micoapi"),
+            "xiaomiio runs out": lambda: run_out("xiaomiio"),
+            "all service tokens run out": cloud.expire_service_tokens,
+            "saved login voided": cloud.expire_pass_tokens,
+            "odd answers": odd_answers,
+            "new login copied": copy_new_login,
+            "older file copied": lambda: put(rng.choice(exports)),
+            "same file copied again": put_again,
+            "file deleted": delete,
+            "hand-made file": lambda: put('{"micoapi": ["made", "up"]}'),
+            "half-copied file": lambda: put(exports[-1][: len(exports[-1]) // 2]),
+        }
+        uses_the_login = ("hear", "say", "wake")
+        #: A file has arrived that the host has had no occasion to look at.
+        unseen_file = False
+
+        def host_asked() -> int:
+            return sum(who == "host" for who, _ in asked)
+
+        async def step(name: str) -> None:
+            nonlocal unseen_file, last_put
+            blocked = bool(host.account.needs_person) and not unseen_file
+            able = can_renew() and name in uses_the_login
+            asked_before = host_asked()
+            outcome = actions[name]()
+            if asyncio.iscoroutine(outcome):
+                outcome = await outcome
+            told.append(f"{name}: {outcome}" if isinstance(outcome, bool) else name)
+            if name in uses_the_login:
+                unseen_file = False
+            elif name == "same file copied again":
+                pass  # nothing in it that the host has not seen
+            elif name.endswith(("copied", "file")):
+                unseen_file = True
+                last_put = token_file.read_text() if put_there else last_put
+            if blocked and host_asked() > asked_before:
+                problems.append("asked Xiaomi again while only a person could help")
+            if able and outcome is False:
+                problems.append(f"cannot {name}, although it can renew its login")
+            if strangers := sorted({device for _, device in asked} - devices):
+                problems.append(f"asked Xiaomi as another device: {strangers}")
+            if put_there is None:
+                return
+            try:
+                in_file = json.loads(token_file.read_text())
+            except (OSError, ValueError):
+                in_file = None
+            if not _is_login(in_file):
+                problems.append("the login the owner put there is gone from the file")
+                return
+            own = password == cloud.password  # such a host can log in by itself
+            if not own and in_file["passToken"] != put_there["passToken"]:
+                problems.append("another login is in the file than the owner put there")
+            for service in ("micoapi", "xiaomiio"):
+                # Not when the host has renewed that token by itself since.
+                kept = in_file.get(service)
+                own = kept is not None and kept not in owners_tokens[service]
+                missing = accepted(put_there, service) and not accepted(
+                    in_file, service
+                )
+                if missing and not own:
+                    problems.append(f"a {service} token that works went missing")
+            if accepted(put_there, "micoapi") and rng.random() < 0.3:
+                unseen_file = False
+                if not await hears():
+                    problems.append(
+                        "deaf, though the owner's file has a token that works"
+                    )
+
+        assert await hears("基线") or await hears("开始"), "the host never heard"
+        for _ in range(rng.randint(2, 10)):
+            await step(pick(rng, LOGIN_EVENTS))
+            if problems:
+                return problems, told
+        await step("new login copied")
+        told.append("THE OWNER HAS PUT A NEW LOGIN THERE")
+        for name in rng.sample(uses_the_login, 3):
+            await step(name)
+        # Once more: by now everything has had its chance to settle.
+        problems += [
+            f"cannot {name}" for name in uses_the_login if not await actions[name]()
+        ]
+        return problems, told
+
+    async def test_random_login_histories(self):
+        isolate(self)
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        for seed in range(int(os.environ.get("XIAOBRAIN_SOAK_HISTORIES", "150"))):
+            with self.subTest(seed=seed):
+                problems, told = await self.history(seed)
+                self.assertEqual(problems, [], "\n".join(told))
 
 
 if __name__ == "__main__":

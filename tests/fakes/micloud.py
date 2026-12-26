@@ -228,6 +228,8 @@ class FakeMiCloud:
         #: Every MIoT action received, as sent: ``{"did", "siid", "aiid", "in"}``.
         self.actions: list[dict[str, Any]] = []
         self.password_logins = self.passtoken_logins = 0
+        #: Every time the account site was asked for a login, refused or not.
+        self.login_requests = 0
         #: The ``deviceId`` each login came from. Xiaomi wants a verification
         #: code from an id it has not seen, so a client should stick to one.
         self.login_device_ids: list[str] = []
@@ -385,6 +387,7 @@ class FakeMiCloud:
     # --- account.xiaomi.com ---------------------------------------------
     async def _service_login(self, request: web.Request) -> web.Response:
         sid, cookies = request.query.get("sid", ""), request.cookies
+        self.login_requests += 1
         login = (cookies.get("userId"), cookies.get("passToken"))
         trusted = request.headers.get("X-Network") not in self.distrusted_networks
         if sid in STS_HOSTS and login in self._logins and trusted:
