@@ -24,7 +24,7 @@ from typing import Any
 import miservice
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from miservice import MiIOService, MiNAService, MiTokenStore
-from miservice.miaccount import ACCOUNT_BASE, UA_OTP
+from miservice.miaccount import ACCOUNT_BASE, UA_OTP, parse_resp
 from yarl import URL
 
 from xiaobrain.config import Settings
@@ -65,6 +65,16 @@ DEFAULT_MIOT_ACTIONS = ("5-1", "5-5")
 RENEW_EVERY = 20
 #: Models that ignore the cloud text-to-speech call and need the MIoT action.
 COMMAND_TTS_MODELS = frozenset({"LX04", "X10A", "L05B", "L05C"})
+
+
+#: What to do when Xiaomi answers the request for a verification code with these.
+_CODE_NOT_SENT = {
+    20024: "; that was too many requests, so wait some minutes and try again",
+    87001: (
+        "; it wants a picture puzzle solved first, which cannot be done here. "
+        "Wait an hour or so and try again from your home network"
+    ),
+}
 
 
 class SpeakerError(Exception):
@@ -349,6 +359,10 @@ class MiAccount(miservice.MiAccount):
         super().__init__(*args, **kwargs)
         self._lock = asyncio.Lock()
         self._owner: asyncio.Task[Any] | None = None
+        #: How a person is asked for the verification code; None: nobody can be.
+        self._ask_for_code = self.otp_callback
+        if self._ask_for_code:
+            self.otp_callback = self._code_from_person
         #: Why the login now needs a person (wrong password, expired login,
         #: verification code). Empty while trying again can still help.
         self.needs_person = ""
@@ -595,6 +609,34 @@ class MiAccount(miservice.MiAccount):
             elif response.get("notificationUrl") and not self.otp_callback:
                 self.needs_person = "Xiaomi wants a verification code"
         return response
+
+    async def _code_from_person(self, method: str) -> str:
+        """The verification code. For one that comes by email, Xiaomi has to be
+        told to send it first: the upstream client does that for a text message
+        only, and would wait for an email that was never sent."""
+        if method == "Email":
+            async with self.request(
+                f"{ACCOUNT_BASE}/identity/auth/sendEmailTicket"
+                f"?_dc={int(time.time() * 1000)}",
+                "POST",
+                data={"_flag": "8", "retry": "0", "icode": "", "_json": "true"},
+                headers={"User-Agent": UA_OTP},
+                cookies={"deviceId": self.token["deviceId"]},
+            ) as response:
+                raw, status = await response.read(), response.status
+            try:
+                answer = parse_resp(raw)
+            except ValueError:
+                answer = {}
+            if answer.get("code") != 0:
+                code = answer.get("code", f"HTTP {status}")
+                why = answer.get("tips") or answer.get("desc") or answer.get("reason")
+                hint = _CODE_NOT_SENT.get(code, "")
+                raise Exception(
+                    f"Xiaomi did not send the email with the verification code "
+                    f"(code {code}{f', {why}' if why else ''}){hint}"
+                )
+        return await self._ask_for_code(method)
 
     async def _securityTokenService(self, location, nonce, ssecurity):
         try:

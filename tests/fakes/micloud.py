@@ -248,6 +248,12 @@ class FakeMiCloud:
         #: When set, a password login from a device that has not been verified
         #: is asked for this code first, as Xiaomi does for a new device.
         self.verification_code = ""
+        #: How that code reaches the owner: "phone" or "email".
+        self.code_by = "phone"
+        #: What the request to send it is answered with, when not with success.
+        self.code_refusal: dict[str, Any] | None = None
+        #: The verification sessions a code was sent in.
+        self._code_sessions: set[str] = set()
         #: With a code: land on the "confirm your phone" page after it, which
         #: has to be confirmed before the login goes on.
         self.confirm_phone_page = False
@@ -264,6 +270,9 @@ class FakeMiCloud:
             ("GET", ACCOUNT, "/identity/auth/verifyPhone"): self._code_page,
             ("POST", ACCOUNT, "/identity/auth/sendPhoneTicket"): self._send_code,
             ("POST", ACCOUNT, "/identity/auth/verifyPhone"): self._check_code,
+            ("GET", ACCOUNT, "/identity/auth/verifyEmail"): self._code_page,
+            ("POST", ACCOUNT, "/identity/auth/sendEmailTicket"): self._send_code,
+            ("POST", ACCOUNT, "/identity/auth/verifyEmail"): self._check_code,
             ("GET", ACCOUNT, "/pass/verified"): self._verified,
             ("GET", ACCOUNT, "/fe/service/verifyPhone"): self._code_page,
             ("GET", ACCOUNT, "/pass/confirmed"): self._confirmed,
@@ -434,16 +443,33 @@ class FakeMiCloud:
         return _account_json({"code": 0})
 
     async def _code_methods(self, request: web.Request) -> web.Response:
-        return _account_json({"code": 0, "flag": 4})  # 4: by text message
+        flag = 8 if self.code_by == "email" else 4  # 4: by text message
+        response = _account_json({"code": 0, "flag": flag, "options": [flag]})
+        response.set_cookie("identity_session", _token())
+        return response
 
     async def _send_code(self, request: web.Request) -> web.Response:
+        # Opening the page (GET verifyPhone / verifyEmail) sends nothing: only
+        # this request does, for the way the session was told to use.
+        way = "email" if request.path.endswith("sendEmailTicket") else "phone"
+        form = await request.post()
+        if way != self.code_by or (way == "email" and form.get("_flag") != "8"):
+            return _account_json({"code": 10031, "desc": "参数错误"})
+        if self.code_refusal:
+            return _account_json(self.code_refusal)
         self.codes_sent += 1
-        self.events.append(("code-sent", "phone"))
+        self._code_sessions.add(request.cookies.get("identity_session", ""))
+        self.events.append(("code-sent", way))
         return _account_json({"code": 0})
 
     async def _check_code(self, request: web.Request) -> web.Response:
         form = await request.post()
-        if not self.verification_code or form.get("ticket") != self.verification_code:
+        sent = request.cookies.get("identity_session") in self._code_sessions
+        if (
+            not sent
+            or not self.verification_code
+            or form.get("ticket") != self.verification_code
+        ):
             self.events.append(("code-wrong", str(form.get("ticket"))))
             return _account_json({"code": 70014, "desc": "验证码错误"})
         device = request.cookies.get("deviceId", "")

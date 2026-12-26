@@ -183,7 +183,15 @@ def make_speaker(settings: Settings, interactive: bool = False) -> Any:
         return XiaomiSpeaker(settings)
     from miservice.miaccount import otp_input
 
-    return XiaomiSpeaker(settings, otp_callback=otp_input)
+    async def ask(method: str) -> str:
+        where = "email" if method == "Email" else "phone"
+        print(
+            f"Xiaomi has sent a verification code to the {where} of your account."
+            + (" Look in the spam folder too." if where == "email" else "")
+        )
+        return await otp_input(method)
+
+    return XiaomiSpeaker(settings, otp_callback=ask)
 
 
 def _stamp(settings: Settings, ts_ms: int) -> str:

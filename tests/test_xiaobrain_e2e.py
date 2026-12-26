@@ -1428,6 +1428,39 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cloud.spoken, ["你好"])
         self.assertEqual((cloud.codes_sent, self.asked), (1, ["Phone"]))
 
+    async def test_a_code_by_email_is_sent_before_it_is_asked_for(self):
+        # Seen with the first real account: Xiaomi verifies by email, the
+        # client asked for the code, and no email ever came, because the
+        # upstream client asks Xiaomi to send text messages only.
+        cloud = self.cloud
+        cloud.verification_code = self.code = "246810"
+        cloud.code_by = "email"
+        owner = self.settings(account=cloud.username, password=cloud.password)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            await cli.cmd_login(owner, export=False)
+        self.assertIn("Logged in.", out.getvalue())
+        self.assertEqual(self.asked, ["Email"])
+        self.assertEqual(
+            self.code_events(), ["code-wanted", "code-sent", "code-accepted"]
+        )
+
+    async def test_an_email_that_is_not_sent_is_said_and_no_code_asked_for(self):
+        cloud = self.cloud
+        cloud.verification_code = self.code = "246810"
+        cloud.code_by = "email"
+        owner = self.settings(account=cloud.username, password=cloud.password)
+        for refusal, expected in (
+            ({"code": 20024, "reason": "用户行为被限制"}, "too many requests"),
+            ({"code": 87001}, "picture puzzle"),
+            ({"code": 1, "desc": "oops"}, "code 1, oops"),
+        ):
+            cloud.code_refusal = refusal
+            with self.subTest(refusal), self.assertRaises(SpeakerError) as failed:
+                await cli.cmd_login(owner, export=False)
+            self.assertIn(expected, str(failed.exception))
+            self.assertIn("did not send the email", str(failed.exception))
+        self.assertEqual(self.asked, [])
+
     async def test_the_phone_confirmation_page_after_a_code_is_confirmed(self):
         cloud = self.cloud
         cloud.verification_code = self.code = "246810"
