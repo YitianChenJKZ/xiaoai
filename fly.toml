@@ -7,7 +7,7 @@
 # (the second line stores what `xiaobrain login --export` prints, without pasting it)
 #   fly deploy
 app = "xiaobrain-change-me"
-primary_region = "sin"
+primary_region = "lhr"
 
 [build]
   dockerfile = "deploy/Dockerfile"

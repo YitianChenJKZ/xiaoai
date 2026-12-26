@@ -21,7 +21,7 @@ def short(error: BaseException) -> str:
     return f"{type(error).__name__} {str(error)[:120]}".strip()
 
 
-async def reach(host: str, port: int = 443, limit: float = 8.0) -> str:
+async def reach(host: str, port: int = 443, limit: float = 4.0) -> str:
     """Name, connection and TLS to one host, each with its time."""
     loop, told = asyncio.get_running_loop(), []
     began = time.monotonic()
@@ -33,7 +33,7 @@ async def reach(host: str, port: int = 443, limit: float = 8.0) -> str:
         return f"name not found: {short(error)}"
     addresses = list(dict.fromkeys(item[4][0] for item in found))
     told.append(f"name {time.monotonic() - began:.2f} s")
-    for address in addresses[:4]:
+    for address in addresses[:3]:
         began = time.monotonic()
         try:
             _, writer = await asyncio.wait_for(
@@ -64,7 +64,7 @@ async def reach(host: str, port: int = 443, limit: float = 8.0) -> str:
 async def timed(what: str, call) -> None:
     began = time.monotonic()
     try:
-        answer = await asyncio.wait_for(call(), 12.0)
+        answer = await asyncio.wait_for(call(), 7.0)
     except Exception as error:
         answer = f"FAILED {short(error)}"
     print(f"  {what}: {time.monotonic() - began:.2f} s, {answer}", flush=True)
@@ -111,7 +111,7 @@ async def main(session=None) -> None:
                 return f"playing={await speaker.is_playing()}"
 
             print("Asking:")
-            for _ in range(3):
+            for _ in range(2):
                 await timed("history", history)
                 await timed("the speaker's own last result", from_the_speaker)
                 await timed("playback status", status)

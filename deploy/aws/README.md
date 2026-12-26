@@ -21,7 +21,7 @@ One script does steps 1 to 3 below and can be run again to update. It asks
 before it creates anything. The easiest place for it is
 [AWS CloudShell](https://console.aws.amazon.com/cloudshell/), a terminal in the
 browser that already has the AWS CLI and Docker. There, choose a region at the
-top right (Singapore is close to Xiaomi's servers), upload
+top right (Ireland or London, see step 1), upload
 `xiaobrain-data/mi.token` from your computer (Actions, Upload file), and run:
 
 ```shell
@@ -51,12 +51,14 @@ on your computer, and a default VPC in the region (every new account has one).
 
 ## 1. Push the image
 
-Run from the repository root. Pick any region; one in Asia is closest to
-Xiaomi's servers. Singapore (`ap-southeast-1`) and Tokyo (`ap-northeast-1`) are
-good choices; not Hong Kong, where Anthropic and OpenAI do not offer their APIs.
+Run from the repository root. Take Ireland (`eu-west-1`) or London (`eu-west-2`):
+there Xiaomi's services answer from nearby. From Asia the history and the
+microphone are served from mainland China, and many AWS addresses cannot reach
+it: a server in Singapore stopped hearing the speaker after a while, and Tokyo
+could not connect at all.
 
 ```shell
-REGION=ap-southeast-1
+REGION=eu-west-1
 ```
 
 ```shell

@@ -24,7 +24,7 @@ REGION = (
     os.environ.get("REGION")
     or os.environ.get("AWS_REGION")
     or os.environ.get("AWS_DEFAULT_REGION")
-    or "ap-southeast-1"
+    or "eu-west-1"
 )
 #: What one Systems Manager command can carry, with room to spare.
 MAX_FILE = 40_000
