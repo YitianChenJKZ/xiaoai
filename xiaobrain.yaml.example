@@ -36,7 +36,7 @@ timezone: Asia/Shanghai     # for the time the assistant sees; default: the host
 # device_name:              # picks one speaker by (part of) its name
 # tts_via: auto             # auto, ubus or command: how the speaker is made to talk
 # wake_via: auto            # auto, action or command: how the microphone is re-opened
-# poll_interval: 0.5        # seconds between looks at the conversation history
+# poll_interval: 1          # seconds between looks at the conversation history
 # wake_word: 小爱同学
 continuous: true            # keep listening after each answer, no wake word needed
 mute_native: true           # cut off the built-in assistant's own answer

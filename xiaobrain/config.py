@@ -317,7 +317,7 @@ class Settings:
     #: How the microphone is re-opened: auto, action (the wake-up action of the
     #: model) or command (the wake word, run as if it had been said).
     wake_via: str = "auto"
-    poll_interval: float = 0.5
+    poll_interval: float = 1.0
     wake_word: str = "小爱同学"
 
     # --- model ----------------------------------------------------------

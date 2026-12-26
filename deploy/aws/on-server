@@ -8,6 +8,7 @@ the AWS CLI:
   python3 deploy/aws/on-server log
   python3 deploy/aws/on-server quiet 5       # idle_volume 5; 0 switches it off
   python3 deploy/aws/on-server status        # the last lines of the service log
+  python3 deploy/aws/on-server diagnose      # what works between it and Xiaomi
 """
 
 import base64
@@ -111,6 +112,12 @@ def main(args: list[str]) -> int:
             args[1],
         )
         return on_server("systemctl restart xiaobrain && echo Restarted.")
+    if args == ["diagnose"]:
+        script = Path(__file__).with_name("diagnose.py").read_bytes()
+        return on_server(
+            f"echo {base64.b64encode(script).decode()} | base64 -d | "
+            "docker exec -i xiaobrain python -"
+        )
     if args == ["status"]:
         return on_server("docker logs --tail 60 xiaobrain 2>&1")
     if args[:1] in (["doc"], ["memory"], ["log"]) and args != ["doc", "add"]:

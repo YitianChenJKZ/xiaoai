@@ -8,7 +8,10 @@ before replacing the container is the real ``xiaobrain settings``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
+import io
 import json
 import os
 import re
@@ -18,9 +21,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
+from fakes.micloud import FakeMiCloud
+
+from xiaobrain.config import Settings
+from xiaobrain.speaker.xiaomi import XiaomiSpeaker
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "deploy" / "aws" / "template.yaml"
@@ -618,6 +626,38 @@ class OnServer(unittest.TestCase):
             )
         self.assertIn("备用钥匙在花盆下面。", ran.stdout)
         self.assertIn("doc|add|/tmp/upload|--name|妈妈 notes.md|", ran.stdout)
+
+    def test_diagnose_against_the_simulated_cloud(self):
+        done, calls = self.run_it("diagnose")
+        encoded = self.sent(calls).split()[1]
+        scope = {"__name__": "diagnose"}
+        exec(base64.b64decode(encoded).decode(), scope)
+
+        async def run():
+            async with FakeMiCloud() as cloud:
+                with tempfile.TemporaryDirectory() as tmp:
+                    env = {
+                        "XIAOBRAIN_DATA_DIR": tmp,
+                        "MI_USER": cloud.username,
+                        "MI_PASS": cloud.password,
+                    }
+                    with mock.patch.dict(os.environ, env):
+                        speaker = XiaomiSpeaker(
+                            Settings.load(), session=cloud.session()
+                        )
+                        await speaker.start()
+                        cloud.hear("今天星期几", "星期六")
+                        before = Path(tmp, "mi.token").read_text()
+                        await scope["main"](cloud.session())
+                        self.assertEqual(Path(tmp, "mi.token").read_text(), before)
+                    return before
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            token = json.loads(asyncio.run(run()))
+        self.assertIn("ok, 1 records, last '今天星期几'", out.getvalue())
+        self.assertIn("playback status", out.getvalue())
+        self.assertNotIn(token["passToken"], out.getvalue())
 
     def test_other_commands(self):
         done, calls = self.run_it("quiet", "5")

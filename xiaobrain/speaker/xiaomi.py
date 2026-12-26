@@ -91,7 +91,7 @@ SPEAK_TIMEOUT = 8.0
 #: After the microphone was re-opened a follow-up is likely: for this long the
 #: history is read this often, to cut the built-in answer off sooner.
 FOLLOW_UP_LIKELY = 20.0
-FOLLOW_UP_POLL = 0.2
+FOLLOW_UP_POLL = 0.5
 #: A look at the history takes a fraction of a second. One that hangs (seen
 #: twice in a row from a server in Singapore) must not leave us deaf for long.
 POLL_TIMEOUT = 6.0
