@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  xiaobrain on one small EC2 instance. The container image comes from ECR, the
+  settings and secrets from SSM Parameter Store, and memory lives on its own
+  disk that outlives the instance. No inbound port is opened: the admin page is
+  reached through SSM port forwarding.
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: >-
+      The xiaobrain image in ECR, for example
+      123456789012.dkr.ecr.eu-west-2.amazonaws.com/xiaobrain:latest
+    AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+$
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      An Amazon Linux 2023 image for the instance's processor. Given as a fixed id on purpose: an
+      alias for "the latest" would change between stack updates and make
+      CloudFormation replace the instance.
+  ParameterPrefix:
+    Type: String
+    Default: /xiaobrain
+    Description: >-
+      SSM Parameter Store path. Every parameter directly under it becomes an
+      environment variable of the container, named after its last path segment.
+    AllowedPattern: ^/[A-Za-z0-9_./-]+[A-Za-z0-9_.-]$
+  InstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.nano, t4g.micro, t4g.small, t3.nano, t3.micro, t3.small]
+    Description: >-
+      t4g needs an image built for linux/arm64 and an arm64 AMI, t3 needs
+      linux/amd64 and x86_64.
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: read-xiaobrain-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/*
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: xiaobrain - outbound only, no inbound access
+
+  # Memory, documents, logs and the Xiaomi token. A disk of its own, so it is
+  # not tied to the life of the instance, and a snapshot is kept if the stack
+  # or this volume is ever deleted or replaced.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Size: 4
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - Key: Name
+          Value: xiaobrain-data
+
+  DataAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+      Device: /dev/sdf
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      # The same zone as the data disk, which can only attach within its zone.
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
+      MetadataOptions:
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: xiaobrain
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker
+          # Docker starts a container again by itself after a crash or a power
+          # loss. It must find the data disk mounted then, not the empty
+          # directory underneath: the start script below puts the disk into
+          # /etc/fstab, and this makes Docker wait for that mount at every boot
+          # (and not start at all without it).
+          mkdir -p /etc/systemd/system/docker.service.d
+          cat > /etc/systemd/system/docker.service.d/xiaobrain-data.conf <<'DROPIN'
+          [Unit]
+          RequiresMountsFor=/var/lib/xiaobrain
+          DROPIN
+          systemctl daemon-reload
+          systemctl enable --now docker
+
+          # Runs at every boot and on `systemctl restart xiaobrain`: mount the
+          # data disk, fetch the current settings and image, (re)start the
+          # container. Nothing here is fixed at first boot except the image name.
+          cat > /usr/local/bin/xiaobrain-start <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          REGION=${AWS::Region}
+          IMAGE=${ImageUri}
+          DATA=/var/lib/xiaobrain
+          DISK=/dev/sdf
+          FSTAB=/etc/fstab
+
+          # The data disk is attached a moment after the instance starts.
+          for _ in $(seq 1 90); do
+            [ -e "$DISK" ] && break
+            sleep 2
+          done
+          [ -e "$DISK" ] || { echo "The data disk is not attached as $DISK." >&2; exit 1; }
+          if ! mountpoint -q "$DATA"; then
+            # A disk that already holds a filesystem is never formatted again.
+            blkid "$DISK" >/dev/null 2>&1 || mkfs -t xfs "$DISK"
+            mkdir -p "$DATA"
+            mount "$DISK" "$DATA"
+          fi
+          if ! grep -q "[[:space:]]$DATA[[:space:]]" "$FSTAB"; then
+            # From the next boot on the system mounts the disk itself, before
+            # Docker starts. `nofail` keeps a machine without it reachable.
+            uuid=$(blkid -s UUID -o value "$DISK")
+            echo "UUID=$uuid $DATA xfs defaults,nofail 0 2" >> "$FSTAB"
+          fi
+          # The container is given a directory that exists only on the data
+          # disk, and `--mount` does not create what is missing (`-v` would).
+          # Should Docker ever start the container without the disk, it then
+          # fails to start, where it would otherwise run on an empty directory
+          # of the system disk and take that for the household's memory.
+          if [ ! -d "$DATA/store" ]; then
+            # Once: a disk that an earlier version of this script used has the
+            # data at its top. The container on that layout goes first, so
+            # that nothing is written while the files move.
+            docker rm -f xiaobrain >/dev/null 2>&1 || true
+            mkdir -p "$DATA/.store"
+            find "$DATA" -mindepth 1 -maxdepth 1 ! -name .store ! -name lost+found -print0 |
+              while IFS= read -r -d "" item; do
+                # What an interrupted move already brought over is never replaced.
+                [ -e "$DATA/.store/${!item##*/}" ] || mv -- "$item" "$DATA/.store/"
+              done
+            mv "$DATA/.store" "$DATA/store"
+          fi
+
+          # From here on, whatever fails, the container that was running comes
+          # back with the settings it had: a slip in a parameter, or Parameter
+          # Store being out of reach, must not take the speaker off line.
+          trap 'docker start xiaobrain >/dev/null 2>&1 || true' ERR
+
+          # Settings are taken from Parameter Store as they are, line breaks
+          # included, and reach Docker through this script's environment. (An
+          # environment file can hold one line for each value and no more.)
+          umask 077
+          pairs=$(mktemp)
+          trap 'rm -f "$pairs"' EXIT
+          aws ssm get-parameters-by-path --region "$REGION" \
+            --path "${ParameterPrefix}" --with-decryption --output json |
+            python3 -c '
+          import json, re, sys
+          known = re.compile("(XIAOBRAIN|ANTHROPIC|OPENAI)_[A-Z0-9_]+|MI_(USER|PASS|DID)")
+          answer = sys.stdin.read()
+          if not answer.strip():
+              sys.exit(1)  # the command before has said why
+          for item in json.loads(answer)["Parameters"]:
+              name = item["Name"].rsplit("/", 1)[-1]
+              if not known.fullmatch(name):
+                  print("Skipping", item["Name"], "- not a xiaobrain setting", file=sys.stderr)
+                  continue
+              # A value stored from a file usually ends in a line break.
+              sys.stdout.write(name + "=" + item["Value"].rstrip("\r\n") + "\0")
+          ' > "$pairs"
+          settings=()
+          while IFS= read -r -d "" pair; do
+            export "$pair"
+            settings+=(-e "${!pair%%=*}")
+          done < "$pairs"
+
+          aws ecr get-login-password --region "$REGION" |
+            docker login --username AWS --password-stdin "${!IMAGE%%/*}"
+          docker pull "$IMAGE"
+          # A mistake in a setting, a missing model key or a login secret that
+          # was cut short stops here, with its message in the journal.
+          docker run --rm "${!settings[@]}" "$IMAGE" settings --check >/dev/null
+          docker rm -f xiaobrain 2>/dev/null || true
+          # The admin page listens on the instance's loopback only. Docker
+          # starts the container again when it fails, and after a crash of the
+          # machine, with the settings it has; this script then replaces it.
+          docker run -d --name xiaobrain --restart on-failure \
+            "${!settings[@]}" \
+            -p 127.0.0.1:8080:8080 \
+            --mount "type=bind,source=$DATA/store,target=/data" \
+            "$IMAGE"
+          SCRIPT
+          chmod 755 /usr/local/bin/xiaobrain-start
+
+          cat > /etc/systemd/system/xiaobrain.service <<'UNIT'
+          [Unit]
+          Description=xiaobrain container
+          After=docker.service network-online.target
+          Wants=network-online.target
+          Requires=docker.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/bin/xiaobrain-start
+          ExecStop=/usr/bin/docker stop xiaobrain
+          # A start that failed (no network yet, a parameter with a mistake in
+          # it) is tried again until it works.
+          Restart=on-failure
+          RestartSec=60
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now xiaobrain
+
+Outputs:
+  InstanceId:
+    Description: Use with `aws ssm start-session --target` for logs and the admin page.
+    Value: !Ref Instance
+  DataVolumeId:
+    Description: The disk that holds memory, documents and the Xiaomi token.
+    Value: !Ref DataVolume

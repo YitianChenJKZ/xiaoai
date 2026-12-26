@@ -1,0 +1,70 @@
+# Settings for xiaobrain. Every key is optional, and all of them are listed
+# here with their defaults. Each can also be given as the environment variable
+# XIAOBRAIN_<KEY>, which wins over this file.
+# Run with: xiaobrain --config xiaobrain.yaml run
+#
+# Text needs no quotes in most cases; a number stays as it was typed (0612 is
+# the text 0612). Put a value in quotes when it contains " #" (the rest of the
+# line would be a comment) or ": ", when it starts with a character YAML treats
+# specially (such as # * & ! % @ `), or when it reads as true or false but is
+# meant as text. The program says so when it sees the last case.
+
+# --- model ---
+provider: claude            # claude or openai
+# model: claude-opus-5-6    # default: claude-opus-5-6, or gpt-6.3-astra for openai
+# The model key. Default: ANTHROPIC_API_KEY / OPENAI_API_KEY from the environment.
+# (No comment may follow a key, password or token on its own line.)
+# api_key:
+# api_base:                 # only for a gateway or proxy in front of the provider
+# effort: low               # reasoning effort; lower answers sooner. `default` leaves it to the provider
+# max_tokens: 8000          # upper bound for one reply, thinking included
+# reply_timeout: 30         # seconds to wait for the first words before apologising
+# memory_model:             # model for distilling memories (default: the same model)
+# fallbacks: true           # Claude: retry a declined request on another Claude model
+# assistant_name: Claude    # how the assistant refers to itself (default follows the provider)
+# persona:                  # extra instructions, e.g. who lives in the home
+timezone: Asia/Shanghai     # for the time the assistant sees; default: the host's zone
+
+# --- speaker ---
+# With one speaker on the account nothing is needed here.
+# account:                  # only for logging in without `xiaobrain login`; also MI_USER
+# The account's password, also MI_PASS:
+# password:
+# token_path:               # default: <data_dir>/mi.token
+# hardware:                 # speaker model, e.g. LX06; detected from the account
+# mi_did:                   # picks one speaker by its device id; also MI_DID
+# device_name:              # picks one speaker by (part of) its name
+# tts_via: auto             # auto, ubus or command: how the speaker is made to talk
+# wake_via: auto            # auto, action or command: how the microphone is re-opened
+# poll_interval: 1          # seconds between looks at the conversation history
+# wake_word: 小爱同学
+continuous: true            # keep listening after each answer, no wake word needed
+mute_native: true           # cut off the built-in assistant's own answer
+# idle_volume: 0            # 1 to 100: turn the speaker down to this while it is not answering (0: leave it)
+# native_actions: true      # leave unknown wording to the built-in assistant when it has started to play something
+
+# --- who answers ---
+mode: all                   # all: everything except device commands; keyword: only after a keyword
+keywords: ["请问", "请", "帮我"]
+# native_patterns:          # regular expressions for commands left to the built-in assistant.
+#                           # Default: built-in patterns for devices, music, alarms and weather.
+#                           # A list given here replaces all of them (an empty list: none).
+#                           # As XIAOBRAIN_NATIVE_PATTERNS: a JSON array, or one pattern per line
+#                           # (a value that starts with [ is always read as a JSON array).
+
+# --- memory and context ---
+data_dir: ./xiaobrain-data
+session_idle_minutes: 10    # a pause this long ends a conversation and saves memories
+# history_messages: 200     # messages of the current conversation sent along with each question
+memory_enabled: true
+# max_memories: 200
+# recent_summaries: 5       # how many earlier conversations are summarised in each request
+document_token_budget: 150000
+
+# --- admin page ---
+admin_host: 127.0.0.1
+admin_port: 8080
+# A long random string (at least 8 characters) enables the admin page.
+# Anything shorter, or a word like off, keeps it switched off.
+# admin_token:
+# verbose: false

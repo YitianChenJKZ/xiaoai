@@ -10,6 +10,10 @@ Play ChatGPT and other LLM with Xiaomi AI Speaker
 ![image](https://user-images.githubusercontent.com/15976103/220028375-c193a859-48a1-4270-95b6-ef540e54a621.png)
 ![image](https://user-images.githubusercontent.com/15976103/226802344-9c71f543-b73c-4a47-8703-4c200c434dec.png)
 
+## xiaobrain：不需要常开设备，带上下文和长期记忆
+
+本仓库另有一个独立的包 `xiaobrain`：它运行在云主机上（家里不需要树莓派或一直开着的电脑），让小爱音箱用 Claude 或 OpenAI 的模型回答，支持上传文档作为上下文、长期记忆和完整的对话记录。它不依赖 `xiaogpt`，也不改动音箱本身。使用说明见 [docs/xiaobrain.md](docs/xiaobrain.md)（英文）。
+
 ## 支持的 AI 类型
 
 LLM 调用统一由 [Republic](https://getrepublic.org) 完成，支持 [Republic 的所有 provider](https://getrepublic.org/providers/)，包括：
