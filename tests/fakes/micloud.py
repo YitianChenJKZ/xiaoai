@@ -248,6 +248,8 @@ class FakeMiCloud:
         #: When set, a password login from a device that has not been verified
         #: is asked for this code first, as Xiaomi does for a new device.
         self.verification_code = ""
+        #: Client names api.io.mi.com no longer serves, by how they begin.
+        self.withdrawn_clients: tuple[str, ...] = ("iOS-14.4-6.0.103",)
         #: How that code reaches the owner: "phone" or "email".
         self.code_by = "phone"
         #: What the request to send it is answered with, when not with success.
@@ -574,6 +576,15 @@ class FakeMiCloud:
     # --- api.io.mi.com --------------------------------------------------
     async def _miio(self, request: web.Request) -> web.Response:
         ssecurity = self._authorize(request, "xiaomiio")
+        if request.headers.get("User-Agent", "").startswith(self.withdrawn_clients):
+            # What a real account got, word for word, for the client name built
+            # into miservice 3.0.1. Waiting the 30 seconds changes nothing.
+            return web.Response(
+                status=429,
+                text='{"code":-127, "message":"client withdraw","result":'
+                '{"wait_second":30,"toast_message":"","current_nice":0,'
+                '"current_thresh":0}}',
+            )
         form = await request.post()
         uri = request.path.removeprefix("/app")
         data, nonce, sent = (str(form.get(k)) for k in ("data", "_nonce", "signature"))

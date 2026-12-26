@@ -46,6 +46,7 @@ def client_sign(login: dict[str, Any]) -> str:
 class CloudCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.cloud = FakeMiCloud(username="owner@example.com", password="open sesame")
+        self.cloud.withdrawn_clients = ()  # the bare upstream client is used here
         await self.cloud.start()
         self.addAsyncCleanup(self.cloud.stop)
         tmp = tempfile.TemporaryDirectory()

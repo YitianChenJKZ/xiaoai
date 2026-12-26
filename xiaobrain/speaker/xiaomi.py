@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
@@ -67,6 +68,14 @@ RENEW_EVERY = 20
 COMMAND_TTS_MODELS = frozenset({"LX04", "X10A", "L05B", "L05C"})
 
 
+#: How the client names itself to api.io.mi.com. The name built into miservice
+#: 3.0.1 is of an app version Xiaomi no longer serves: every request there is
+#: answered -127 "client withdraw" (seen on a real S12A). This is the one
+#: miservice itself uses since its pull request 68, which is not released yet.
+UA_MIIO = (
+    "iOS-18.5-9.6.603-iPhone12,3--D7744744F7AF32F0544445285880DD63E47D9BE9-"
+    "8816080-84A3F44E137B71AE-iPhone"
+)
 #: What to do when Xiaomi answers the request for a verification code with these.
 _CODE_NOT_SENT = {
     20024: "; that was too many requests, so wait some minutes and try again",
@@ -530,6 +539,8 @@ class MiAccount(miservice.MiAccount):
             await self._remember()
             store = self.token_store
             store.rejected = sid
+            if sid == "xiaomiio":
+                headers = {**headers, "User-Agent": UA_MIIO}
             try:
                 answer = await super().mi_request(sid, url, data, headers, relogin)
             finally:
@@ -1135,7 +1146,16 @@ class XiaomiSpeaker(Speaker):
                 "`mi_did` is needed for this speaker; set it in the settings."
             )
         siid, aiid = (int(part) for part in action.split("-"))
-        code = await self.miio.miot_action(self.did, (siid, aiid), args)
+        try:
+            code = await self.miio.miot_action(self.did, (siid, aiid), args)
+        except Exception as error:
+            if "client withdraw" in str(error):
+                raise SpeakerError(
+                    "Xiaomi no longer accepts device commands from this program's "
+                    'version of the client (code -127, "client withdraw"); '
+                    "waiting does not help, look for an update of xiaobrain"
+                ) from error
+            raise
         if code != 0:
             unknown = (
                 ""
@@ -1203,8 +1223,8 @@ class XiaomiSpeaker(Speaker):
         }
 
 
-#: Answers of the built-in assistant that are words and nothing else.
-SPOKEN_ANSWERS = ("TTS", "LLM")
+#: "好的，为你播放…", at the start of what the built-in assistant said.
+_ANNOUNCED = re.compile(r"^.{0,8}(为|给)(你|您|大家)(播放|放一?首)")
 
 
 def _native_answer(record: dict[str, Any]) -> str:
@@ -1221,10 +1241,14 @@ def _native_action(record: dict[str, Any]) -> bool:
 
     A spoken answer is one entry of type TTS or LLM. Music comes as a spoken
     line and an audio entry (as other software for this history reads it;
-    `xiaobrain check` prints the types it sees on a real speaker). Only an
-    audio entry counts: an entry of some other kind, such as a card on a
-    speaker with a screen, says nothing about playing.
+    `xiaobrain check` prints the types it sees on a real speaker). An entry of
+    some other kind, such as a card on a speaker with a screen, says nothing
+    about playing. A real S12A recorded a story it played as one LLM entry
+    without any audio entry: "好的，为你播放讲个故事给你听". So an answer that
+    announces it is playing something for you counts as well.
     """
+    if _ANNOUNCED.search(_native_answer(record)):
+        return True
     return any(
         "AUDIO" in str(answer.get("type", "")).upper()
         for answer in record.get("answers") or []

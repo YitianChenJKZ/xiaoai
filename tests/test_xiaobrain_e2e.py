@@ -46,6 +46,7 @@ from xiaobrain.speaker.xiaomi import (
     LoginRejected,
     SpeakerError,
     XiaomiSpeaker,
+    _native_action,
     bootstrap_token,
     export_token,
 )
@@ -1971,6 +1972,33 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pause", kinds)
         self.assertIn("action", kinds)
         self.assertEqual(self.cloud.spoken[0][:6], "你好，这是一")
+
+    async def test_a_client_name_xiaomi_has_withdrawn_is_explained(self):
+        # Seen on a real speaker: the wake-up was refused with -127 because of
+        # the client name in miservice 3.0.1. The current one works (every
+        # other test); when Xiaomi withdraws that too, the report says so.
+        self.cloud.withdrawn_clients = ("iOS-",)
+        passed, report = await self.check(
+            person=[lambda: self.cloud.hear("给我讲个故事", "从前有座山")] * 2
+        )
+        self.assertTrue(passed, report)
+        self.assertIn("no longer accepts device commands", report)
+        self.assertNotIn("wait_second", report)
+
+    def test_playing_that_is_only_announced_in_words(self):
+        # As a real S12A recorded "给我讲个故事", which it answered by playing one.
+        def record(kind, text):
+            return {"answers": [{"type": kind, kind.lower(): {"text": text}}]}
+
+        played = ("好的，为你播放讲个故事给你听", "为您播放晴天", "好的，给你放首歌")
+        for text in played:
+            self.assertTrue(_native_action(record("LLM", text)), text)
+        for text in (
+            "今天是星期六",
+            "播放器在桌面上",
+            "我可以陪你聊天，也能为你播放音乐",
+        ):
+            self.assertFalse(_native_action(record("LLM", text)), text)
 
     async def test_problems_are_named(self):
         # Nobody says anything, and the model key is rejected.
