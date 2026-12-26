@@ -534,6 +534,12 @@ def main(argv: list[str] | None = None) -> None:
                 cmd_memory(settings, options)
         elif command == "log":
             cmd_log(settings, options.n)
+        sys.stdout.flush()  # so that a closed pipe is noticed here
+    except BrokenPipeError:
+        # `xiaobrain log | head`: the reader has seen enough. What is left to
+        # write goes nowhere, or Python would complain once more at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        raise SystemExit(1)
     except (LLMError, DocumentTooLarge, ValueError, OSError) as error:
         raise SystemExit(f"Error: {error}")
     except sqlite3.Error as error:
