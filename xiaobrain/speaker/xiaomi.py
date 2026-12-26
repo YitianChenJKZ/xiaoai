@@ -85,6 +85,13 @@ WAKE_ACTIONS = {
 }
 #: A speaker that did not answer the cloud in time ("远程控制超时").
 DEVICE_TIMEOUT = "3012"
+#: How long to wait for the answer to a text-to-speech call. It holds the
+#: account meanwhile, which every other request waits for.
+SPEAK_TIMEOUT = 8.0
+#: After the microphone was re-opened a follow-up is likely: for this long the
+#: history is read this often, to cut the built-in answer off sooner.
+FOLLOW_UP_LIKELY = 20.0
+FOLLOW_UP_POLL = 0.2
 #: During a long run of failed polls, try a renewal every this many failures.
 RENEW_EVERY = 20
 #: Models that ignore the cloud text-to-speech call and need the MIoT action.
@@ -815,6 +822,10 @@ class XiaomiSpeaker(Speaker):
         self._taken_seen = 0
         #: Polls Xiaomi refused since the last good one.
         self._refusals = 0
+        #: Until when the history is read more often (monotonic).
+        self._eager_until = 0.0
+        #: The volume to go back to while it is turned down (`idle_volume`).
+        self._volume: int | None = None
         #: Scales the waits while the speaker talks; tests set it near zero.
         self.pace = 1.0
         self.last_error = ""
@@ -1009,7 +1020,10 @@ class XiaomiSpeaker(Speaker):
             self._accept(records)
             if not self._pending:
                 elapsed = time.monotonic() - started
-                await asyncio.sleep(max(0.0, self.settings.poll_interval - elapsed))
+                interval = self.settings.poll_interval
+                if time.monotonic() < self._eager_until:
+                    interval = min(interval, FOLLOW_UP_POLL)
+                await asyncio.sleep(max(0.0, interval - elapsed))
 
     def _accept(self, records: list[dict[str, Any]]) -> None:
         newest = max((r.get("time") or 0 for r in records), default=0)
@@ -1215,13 +1229,17 @@ class XiaomiSpeaker(Speaker):
         if not text:
             # A link, marks, dots or an emoji: nothing a voice can say.
             return False
+        await self.unhush()
+        began = time.monotonic()
         if self._tts_by_command:
             await self._action(self._actions[0], [text])
         else:
             await self._speak(text)
         # There is no "finished speaking" signal: wait the estimated time, then
-        # until the speaker reports it is idle.
-        await asyncio.sleep(speech_seconds(text) * self.pace)
+        # until the speaker reports it is idle. (The call itself can take
+        # seconds in which it already speaks.)
+        spent = time.monotonic() - began if self.pace == 1.0 else 0.0
+        await asyncio.sleep(max(1.0, speech_seconds(text) - spent) * self.pace)
         for _ in range(60):
             if not await self.is_playing():
                 break
@@ -1229,21 +1247,31 @@ class XiaomiSpeaker(Speaker):
         return True
 
     async def _speak(self, text: str) -> None:
-        """The cloud text-to-speech call, once more when the speaker did not
-        answer the cloud in time (seen now and then on a real one)."""
+        """The cloud text-to-speech call, once more when there was no answer.
+
+        No answer does not mean it was not heard. A real speaker often says a
+        long text while the cloud reports that it did not answer in time
+        (3012), or gives no answer at all for half a minute.
+        """
         for attempt in range(3):
             try:
-                if await self.mina.text_to_speech(self.device_id, text):
+                call = self.mina.text_to_speech(self.device_id, text)
+                if await asyncio.wait_for(call, SPEAK_TIMEOUT):
                     return
+            except (TimeoutError, ClientError, OSError) as error:
+                problem = str(error) or "no answer"
             except Exception as error:
                 if DEVICE_TIMEOUT not in str(error):
                     raise
-                log.info("The speaker did not answer in time; trying once more")
-                await asyncio.sleep(1.0 * self.pace)
+                problem = "the speaker did not answer in time"
+            else:
+                raise SpeakerError("The speaker refused the text-to-speech request.")
+            for _ in range(6):  # it begins to talk a second or two after the call
                 if await self.is_playing():
-                    return  # it had heard after all; do not say it twice
-                continue
-            raise SpeakerError("The speaker refused the text-to-speech request.")
+                    log.info("Speaking, although the call failed: %s", problem)
+                    return  # do not say it twice
+                await asyncio.sleep(0.5 * self.pace)
+            log.info("The call to speak failed (%s); trying once more", problem)
         raise SpeakerError(
             "The speaker does not answer Xiaomi's cloud; is its Wi-Fi all right?"
         )
@@ -1271,7 +1299,44 @@ class XiaomiSpeaker(Speaker):
             return "action" if self.hardware in WAKE_ACTIONS else "command"
         return self.settings.wake_via
 
+    # --- volume ---------------------------------------------------------
+    async def hush(self) -> None:
+        level = self.settings.idle_volume
+        if not level or self._volume is not None:
+            return
+        # Kept on disk: after a crash the speaker is still turned down, and
+        # that must not be taken for the owner's own setting.
+        kept = Path(self.settings.data_dir) / "speaker-volume"
+        try:
+            await asyncio.sleep(1.5 * self.pace)  # the chime is to be heard
+            status = await self.mina.player_get_status(self.device_id) or {}
+            volume = int(status.get("volume") or 0)
+            if status.get("status") == 1 or volume <= 0:
+                return  # music, or a speaker that does not tell its volume
+            if volume <= level:
+                volume = int(kept.read_text()) if kept.exists() else 0
+                if volume <= level:
+                    return  # the owner likes it this quiet
+            kept.write_text(str(volume))
+            self._volume = volume
+            await self.mina.player_set_volume(self.device_id, level)
+        except Exception as error:
+            log.debug("Could not turn the volume down: %s", error)
+
+    async def unhush(self) -> None:
+        if self._volume is None:
+            return
+        for _ in range(2):
+            try:
+                await self.mina.player_set_volume(self.device_id, self._volume)
+            except Exception as error:
+                log.warning("Could not turn the volume up again: %s", error)
+            else:
+                self._volume = None
+                return
+
     async def wake(self, way: str = "") -> None:
+        self._eager_until = time.monotonic() + FOLLOW_UP_LIKELY
         if (way or self.wake_way) == "action":
             await self._action(WAKE_ACTIONS.get(self.hardware, "5-3"), [])
         else:

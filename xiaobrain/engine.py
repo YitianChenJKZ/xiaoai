@@ -170,6 +170,8 @@ class Engine:
         finally:
             self.state = "stopped"
             await self.shutdown(maintenance)
+            # However it ends, the speaker is not left turned down.
+            await self._settled(self.speaker.unhush())
 
     async def shutdown(self, *others: asyncio.Task[Any]) -> None:
         """Stop the answer in progress and ``others``, and wait for all of them.
@@ -203,6 +205,7 @@ class Engine:
                 delay = min(delay * 2, 900.0)
             else:
                 self.state, self.last_error = "listening", ""
+                await self.speaker.hush()
                 return
 
     async def handle(self, utterance: Utterance) -> None:
@@ -267,6 +270,7 @@ class Engine:
             else:
                 # The speaker has the floor: what follows is about what it does.
                 self._more_until = 0.0
+                await self.speaker.unhush()  # its answer is to be heard
 
     def _after_a_piece(self) -> bool:
         """Whether the model is telling something asked for, or just has."""
@@ -390,6 +394,7 @@ class Engine:
                 await self.speaker.wake()
             except Exception as error:
                 log.warning("Could not re-open the microphone: %s", error)
+        await self.speaker.hush()
 
     async def _next(self, outbox: _Outbox, first: bool) -> str | None:
         """The next text to speak. The first words have a deadline."""

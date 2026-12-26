@@ -14,6 +14,25 @@ Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 12 GB of disk and
 the public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough
 memory for the container, with little to spare.
 
+## The short way
+
+One script does steps 1 to 3 below and can be run again to update. It asks
+before it creates anything. The easiest place for it is
+[AWS CloudShell](https://console.aws.amazon.com/cloudshell/), a terminal in the
+browser that already has the AWS CLI and Docker. There, choose a region at the
+top right (Singapore is close to Xiaomi's servers), upload
+`xiaobrain-data/mi.token` from your computer (Actions, Upload file), and run:
+
+```shell
+git clone -b claude/gracious-cannon-elja5p https://github.com/YitianChenJKZ/xiaoai.git && bash xiaoai/deploy/aws/deploy ~/mi.token
+```
+
+Delete the uploaded file afterwards (`rm ~/mi.token`): it is a login to your
+Xiaomi account. To remove everything again, delete the stack `xiaobrain` in
+CloudFormation; the memory disk is kept as a snapshot.
+
+## Step by step
+
 You need the AWS CLI, Docker, and the
 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
 on your computer, and a default VPC in the region (every new account has one).
@@ -21,7 +40,8 @@ on your computer, and a default VPC in the region (every new account has one).
 ## 1. Push the image
 
 Run from the repository root. Pick any region; one in Asia is closest to
-Xiaomi's servers (Hong Kong, `ap-east-1`, has to be enabled on the account first).
+Xiaomi's servers. Singapore (`ap-southeast-1`) and Tokyo (`ap-northeast-1`) are
+good choices; not Hong Kong, where Anthropic and OpenAI do not offer their APIs.
 
 ```shell
 REGION=ap-southeast-1

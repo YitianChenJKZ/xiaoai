@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Puts xiaobrain on AWS, or updates it there, in one go. Everything it does is
+# described step by step in README.md next to this file.
+#
+# Runs in AWS CloudShell (nothing to install) or on a computer with the AWS CLI
+# and Docker. Needs the Xiaomi login made at home by `xiaobrain login`:
+#   bash deploy/aws/deploy [path/to/mi.token]
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+REGION=${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-ap-southeast-1}}}
+STACK=xiaobrain
+export AWS_PAGER=""
+aws() { command aws --region "$REGION" "$@"; }
+die() { echo "Error: $*" >&2; exit 1; }
+
+for tool in aws docker python3; do
+  command -v "$tool" >/dev/null || die "$tool is not installed here. AWS CloudShell has all that is needed."
+done
+docker info >/dev/null 2>&1 || die "Docker is not running."
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text) ||
+  die "you are not signed in to AWS here."
+
+TOKEN=${1:-}
+if [ -z "$TOKEN" ]; then
+  for candidate in xiaobrain-data/mi.token "$HOME/mi.token"; do
+    if [ -f "$candidate" ]; then TOKEN=$candidate; break; fi
+  done
+fi
+has() { aws ssm get-parameter --name "/xiaobrain/$1" --query Parameter.Name --output text >/dev/null 2>&1; }
+put() { aws ssm put-parameter --type "$3" --overwrite --name "/xiaobrain/$1" --value "$2" >/dev/null; }
+
+if [ -n "$TOKEN" ]; then
+  python3 -c '
+import json, sys
+token = json.load(open(sys.argv[1]))
+sys.exit(not {"deviceId", "userId", "passToken"} <= set(token))
+' "$TOKEN" 2>/dev/null || die "$TOKEN is not a Xiaomi login (xiaobrain-data/mi.token, written by \`xiaobrain login\`)."
+elif ! has XIAOBRAIN_MI_TOKEN; then
+  die "no Xiaomi login found. Upload xiaobrain-data/mi.token from the computer where you ran \`xiaobrain login\`, and pass its path."
+fi
+
+EXISTS=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)
+echo "AWS account $ACCOUNT, region $REGION: $([ -n "$EXISTS" ] && echo "updating xiaobrain" || echo "installing xiaobrain")."
+if [ -z "$EXISTS" ]; then
+  echo "This starts one small server that costs roughly 7 to 10 USD a month until you delete the stack."
+fi
+read -rp "Go on? [y/N] " answer
+[[ $answer == [yY]* ]] || die "stopped; nothing was changed."
+
+if ! has ANTHROPIC_API_KEY && ! has OPENAI_API_KEY && ! has XIAOBRAIN_API_KEY; then
+  read -rsp "Anthropic API key (not shown): " key; echo
+  [ -n "$key" ] || die "a model key is needed."
+  put ANTHROPIC_API_KEY "$key" SecureString
+fi
+if ! has XIAOBRAIN_TIMEZONE; then
+  read -rp "Your time zone [Europe/London]: " zone
+  put XIAOBRAIN_TIMEZONE "${zone:-Europe/London}" String
+fi
+ADMIN=""
+if ! has XIAOBRAIN_ADMIN_TOKEN; then
+  ADMIN=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+  put XIAOBRAIN_ADMIN_TOKEN "$ADMIN" SecureString
+fi
+if [ -n "$TOKEN" ]; then
+  put XIAOBRAIN_MI_TOKEN "$(base64 <"$TOKEN" | tr -d '\n')" SecureString
+fi
+
+# The image is built on this machine, so the server gets the same kind of
+# processor. An installed server keeps its kind and its system image: another
+# one would make CloudFormation replace it.
+case $(uname -m) in
+  arm64 | aarch64) ARCH=arm64 TYPE=t4g.micro ;;
+  *) ARCH=x86_64 TYPE=t3.micro ;;
+esac
+AMI=""
+if [ -n "$EXISTS" ]; then
+  of() { aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text; }
+  AMI=$(of AmiId) TYPE=$(of InstanceType)
+  case $TYPE in t4g.*) ARCH=arm64 ;; *) ARCH=x86_64 ;; esac
+fi
+if [ -z "$AMI" ]; then
+  AMI=$(aws ssm get-parameter --name "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-$ARCH" --query Parameter.Value --output text)
+fi
+[ "$ARCH" = arm64 ] && PLATFORM=linux/arm64 || PLATFORM=linux/amd64
+
+REGISTRY=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com
+IMAGE=$REGISTRY/xiaobrain:latest
+aws ecr describe-repositories --repository-names xiaobrain >/dev/null 2>&1 ||
+  aws ecr create-repository --repository-name xiaobrain >/dev/null
+aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
+echo "Building the image..."
+docker build --platform "$PLATFORM" -f deploy/Dockerfile -t "$IMAGE" .
+docker push "$IMAGE"
+
+echo "Setting up the server (a few minutes the first time)..."
+aws cloudformation deploy --stack-name "$STACK" --template-file deploy/aws/template.yaml \
+  --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+  --parameter-overrides "ImageUri=$IMAGE" "AmiId=$AMI" "InstanceType=$TYPE"
+INSTANCE=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+if [ -n "$EXISTS" ]; then
+  aws ssm send-command --instance-ids "$INSTANCE" --document-name AWS-RunShellScript \
+    --parameters '{"commands":["systemctl restart xiaobrain"]}' >/dev/null
+fi
+
+echo
+echo "Done. Stop \`xiaobrain run\` everywhere else, or two of them answer."
+echo "The server needs about five minutes to start; then talk to the speaker."
+echo "Its log:"
+echo "  aws ssm start-session --region $REGION --target $INSTANCE --document-name AWS-StartInteractiveCommand --parameters '{\"command\":[\"sudo docker logs --tail 100 -f xiaobrain\"]}'"
+if [ -n "$ADMIN" ]; then
+  echo "Password of the admin page, shown only now (keep it): $ADMIN"
+fi

@@ -241,6 +241,7 @@ The ones that matter most:
 | `persona` | extra instructions, such as who lives in the home | |
 | `mode` | `all`, or `keyword` to answer only after one of `keywords` | `all` |
 | `native_patterns` | regular expressions for commands left to the speaker | device, media, alarm, weather phrases |
+| `idle_volume` | 1 to 100: keep the speaker this quiet while it is not answering, so the start of the built-in answer is hardly heard; it is turned up again for every answer | `0` (off) |
 | `native_actions` | leave wording that no pattern knows to the speaker when it has started to play something for it | `true` |
 | `continuous` | re-open the microphone after each answer | `true` |
 | `wake_via` | how: `action` (the wake-up action of the model), `command` (run the wake word), or `auto`; `xiaobrain check` tries both | `auto` |

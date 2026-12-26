@@ -15,7 +15,7 @@ Parameters:
   AmiId:
     Type: AWS::EC2::Image::Id
     Description: >-
-      An Amazon Linux 2023 arm64 image. Given as a fixed id on purpose: an
+      An Amazon Linux 2023 image for the instance's processor. Given as a fixed id on purpose: an
       alias for "the latest" would change between stack updates and make
       CloudFormation replace the instance.
   ParameterPrefix:
@@ -28,8 +28,10 @@ Parameters:
   InstanceType:
     Type: String
     Default: t4g.micro
-    AllowedValues: [t4g.nano, t4g.micro, t4g.small]
-    Description: Arm instances; the image must be built for linux/arm64.
+    AllowedValues: [t4g.nano, t4g.micro, t4g.small, t3.nano, t3.micro, t3.small]
+    Description: >-
+      t4g needs an image built for linux/arm64 and an arm64 AMI, t3 needs
+      linux/amd64 and x86_64.
 
 Resources:
   Role:

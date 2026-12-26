@@ -56,6 +56,12 @@ class Speaker(abc.ABC):
     async def wake(self) -> None:
         """Open the microphone for a follow-up, as if the wake word was said."""
 
+    async def hush(self) -> None:
+        """Turn the volume down until xiaobrain speaks (`idle_volume`)."""
+
+    async def unhush(self) -> None:
+        """Turn it up again, for an answer or for the built-in assistant."""
+
     @abc.abstractmethod
     async def close(self) -> None: ...
 

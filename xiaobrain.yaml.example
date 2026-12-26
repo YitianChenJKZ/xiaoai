@@ -40,6 +40,7 @@ timezone: Asia/Shanghai     # for the time the assistant sees; default: the host
 # wake_word: 小爱同学
 continuous: true            # keep listening after each answer, no wake word needed
 mute_native: true           # cut off the built-in assistant's own answer
+# idle_volume: 0            # 1 to 100: turn the speaker down to this while it is not answering (0: leave it)
 # native_actions: true      # leave unknown wording to the built-in assistant when it has started to play something
 
 # --- who answers ---

@@ -355,6 +355,10 @@ class Settings:
     continuous: bool = True
     #: Stop the speaker's own answer as soon as the model takes the question.
     mute_native: bool = True
+    #: While nobody is being answered, keep the volume at this level (1 to 100),
+    #: so that what the built-in assistant says before it is cut off is hardly
+    #: heard. 0 leaves the volume alone.
+    idle_volume: int = 0
     #: Leave wording that no pattern knows to the built-in assistant when the
     #: history shows that it started to play something for it.
     native_actions: bool = True
@@ -439,6 +443,8 @@ class Settings:
                     f"native_patterns: {pattern!r} is not a valid regular "
                     f"expression ({error})"
                 ) from error
+        if not 0 <= self.idle_volume <= 100:
+            raise ValueError(f"idle_volume must be 0 to 100, got {self.idle_volume}")
         if not 0 <= self.admin_port <= 65535:
             raise ValueError(f"admin_port must be 0 to 65535, got {self.admin_port}")
         for name in ("reply_timeout", "poll_interval", "session_idle_minutes"):

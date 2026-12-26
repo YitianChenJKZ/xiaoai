@@ -8,6 +8,7 @@ before replacing the container is the real ``xiaobrain settings``.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -466,6 +467,100 @@ class StartScript(unittest.TestCase):
         # are waited for it.
         waits = (self.ctl / "sleeps").read_text().split()
         self.assertEqual(sum(int(w) for w in waits if w != "sleep"), 180)
+
+
+AWS_STAND_IN = """#!/usr/bin/env bash
+echo "aws $*" >> "$LOG"
+case "$*" in
+  *get-caller-identity*) echo 123456789012 ;;
+  *"get-parameter --name /aws/service/"*) echo "ami-new-${8##*-}" ;;
+  *"get-parameter --name /xiaobrain/"*) [ -n "$INSTALLED" ] || exit 255 ;;
+  *StackStatus*) [ -n "$INSTALLED" ] && echo CREATE_COMPLETE || exit 255 ;;
+  *"=='AmiId'"*) echo ami-old ;;
+  *"=='InstanceType'"*) echo t4g.micro ;;
+  *InstanceId*) echo i-1 ;;
+  *describe-repositories*) [ -n "$INSTALLED" ] || exit 255 ;;
+  *get-login-password*) echo registry-password ;;
+esac
+"""
+
+
+class DeployScript(unittest.TestCase):
+    """deploy/aws/deploy with stand-ins for aws, docker and the processor."""
+
+    def deploy(self, answers, installed="", token=None, machine="x86_64"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, log = Path(tmp), Path(tmp) / "log"
+            log.touch()
+            commands = {
+                "aws": AWS_STAND_IN,
+                "docker": '#!/bin/sh\necho "docker $*" >> "$LOG"\n'
+                'if [ "$1" = login ]; then cat >/dev/null; fi\n',
+                "uname": f"#!/bin/sh\necho {machine}\n",
+            }
+            for name, text in commands.items():
+                (root / name).write_text(text)
+                (root / name).chmod(0o755)
+            command = ["bash", str(ROOT / "deploy/aws/deploy")]
+            if token is not None:
+                (root / "mi.token").write_text(token)
+                command.append(str(root / "mi.token"))
+            done = subprocess.run(
+                command,
+                input=answers,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "HOME": tmp,
+                    "LOG": str(log),
+                    "INSTALLED": installed,
+                },
+            )
+            return done, log.read_text()
+
+    TOKEN = '{"deviceId": "D", "userId": 1, "passToken": "P"}'
+
+    def test_installing(self):
+        done, log = self.deploy("y\nsk-ant-key\n\n", token=self.TOKEN)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        encoded = base64.b64encode(self.TOKEN.encode()).decode()
+        for part in (
+            "--name /xiaobrain/ANTHROPIC_API_KEY --value sk-ant-key",
+            "--name /xiaobrain/XIAOBRAIN_TIMEZONE --value Europe/London",
+            f"--name /xiaobrain/XIAOBRAIN_MI_TOKEN --value {encoded}",
+            "ecr create-repository",
+            "docker build --platform linux/amd64",
+            "InstanceType=t3.micro",
+        ):
+            self.assertIn(part, log)
+        self.assertRegex(log, r"XIAOBRAIN_ADMIN_TOKEN --value [0-9a-f]{32}\n")
+        self.assertNotIn("systemctl restart", log)
+        self.assertNotIn("sk-ant-key", done.stdout + done.stderr)
+        self.assertIn(
+            "linux/arm64", self.deploy("y\nk\n\n", token=self.TOKEN, machine="arm64")[1]
+        )
+
+    def test_updating_keeps_the_server_and_its_settings(self):
+        done, log = self.deploy("y\n", installed="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("AmiId=ami-old InstanceType=t4g.micro", log)
+        self.assertIn("docker build --platform linux/arm64", log)
+        self.assertIn("systemctl restart xiaobrain", log)
+        self.assertNotIn("put-parameter", log)
+
+    def test_nothing_is_changed_without_a_yes_or_a_login(self):
+        for answers, token, why in (
+            ("n\n", self.TOKEN, "nothing was changed"),
+            ("", self.TOKEN, ""),
+            ("y\n", '{"micoapi": 1}', "is not a Xiaomi login"),
+            ("y\n", None, "no Xiaomi login found"),
+        ):
+            with self.subTest(why):
+                done, log = self.deploy(answers, token=token)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(why, done.stderr)
+                self.assertNotRegex(log, "put-parameter|create|cloudformation deploy")
 
 
 class BuildContext(unittest.TestCase):

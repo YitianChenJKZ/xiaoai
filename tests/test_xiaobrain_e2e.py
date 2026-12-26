@@ -578,6 +578,23 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         await host.until(lambda: host.engine.state == "listening", "the first login")
         self.assertEqual(self.cloud.login_requests, requests)
 
+    async def test_the_speaker_is_quiet_only_while_nobody_is_answered(self):
+        server = await self.model_server(FakeAnthropic)
+        home = Household(self, self.cloud, server, "claude", self.data, idle_volume=4)
+        box = self.cloud.speakers[0]
+        await home.start()
+        await home.until(lambda: box.volume == 4, "the volume to go down")
+        await home.say_to_speaker("给我讲个笑话")
+        levels = [v for kind, v in self.cloud.events if kind in ("volume", "tts")]
+        self.assertEqual(levels[:2], [4, 30])
+        self.assertEqual(box.volume, 4)
+        await home.say_to_speaker("今天天气怎么样")
+        self.assertEqual(box.volume, 30)  # the built-in answer is to be heard
+        await home.say_to_speaker("给我讲个笑话")
+        self.assertEqual(box.volume, 4)
+        await home.stop()
+        self.assertEqual(box.volume, 30)
+
     async def test_the_same_dead_file_copied_again_costs_nothing(self):
         # A host that cannot renew, with a login whose tokens have run out.
         # A request to the speaker has its token rejected, so the host takes
@@ -1768,6 +1785,36 @@ class SpeakingOnARealSpeaker(unittest.IsolatedAsyncioTestCase):
         self.answers("late")
         await self.speaker.say("你好你好")
         self.assertEqual(self.cloud.spoken, ["你好你好"])
+
+    async def test_a_call_that_hangs_while_the_text_is_spoken(self):
+        # Seen twice with long answers: no reply for 30 s, and the answer was
+        # taken for lost although the owner had heard all of it.
+        self.cloud.seconds_per_char = 0.2
+
+        async def hangs(device_id, text):
+            await self.real(device_id, text)
+            await asyncio.sleep(60)
+
+        self.speaker.mina.text_to_speech = hangs
+        with patch("xiaobrain.speaker.xiaomi.SPEAK_TIMEOUT", 0.05):
+            self.assertTrue(await self.speaker.say("你好你好你好"))
+        self.assertEqual(self.cloud.spoken, ["你好你好你好"])
+
+    async def test_the_volume_between_answers(self):
+        speaker, box = self.speaker, self.cloud.speakers[0]
+        await speaker.hush()
+        self.assertEqual(box.volume, 30)  # off by default
+        speaker.settings.idle_volume = 5
+        await speaker.hush()
+        self.assertEqual(box.volume, 5)
+        await speaker.say("你好")  # as loud as the owner had it
+        self.assertEqual(box.volume, 30)
+        await speaker.hush()
+        # The service dies here; the next one still knows the owner's volume.
+        speaker._volume = None
+        await speaker.hush()
+        await speaker.unhush()
+        self.assertEqual(box.volume, 30)
 
     async def test_a_speaker_that_never_answers_is_said_in_one_line(self):
         self.answers("lost", "lost", "lost")
