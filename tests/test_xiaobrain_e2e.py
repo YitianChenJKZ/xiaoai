@@ -1366,6 +1366,25 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         distill = await self.run_cli("memory", "distill")
         self.assertIn("Distilled 1 conversation(s).", distill.stdout)
 
+    async def test_an_older_python_is_told_so(self):
+        # Before any import that only a newer Python understands.
+        script = (
+            "import runpy, sys; sys.version_info = (3, 9, 6, 'final', 0); "
+            "runpy.run_module('xiaobrain', run_name='__main__')"
+        )
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr.strip(),
+            "xiaobrain needs Python 3.12 or newer; this is Python 3.9.",
+        )
+
     async def test_operator_mistakes_end_in_one_line(self):
         cases = {
             "unknown zone": (
