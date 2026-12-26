@@ -784,7 +784,7 @@ class XiaomiSpeaker(Speaker):
 
     async def say(self, text: str) -> bool:
         text = for_speech(text)
-        if not any(map(str.isalnum, text)):
+        if not text:
             # A link, marks, dots or an emoji: nothing a voice can say.
             return False
         if self._tts_by_command:

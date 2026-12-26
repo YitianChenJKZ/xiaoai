@@ -9,8 +9,10 @@ import re
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
+import routing_phrases
 from fakes.pdf import locked_pdf, tiny_pdf
 
 from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
@@ -476,7 +478,16 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
                 ["see http://a.b/c?d=1 for more. Done!"],
             ),
             "a real question": (["Really?", " Yes."], ["Really?", " Yes."]),
-            # Not at the colon of its own "https:" either.
+            # Not at the colon of its own "https:" either, also when the
+            # slashes have not arrived yet.
+            "link whose scheme ends a delta": (
+                ["x" * 60 + " https:", "//a.b/c d"],
+                ["x" * 60 + " https://a.b/c d"],
+            ),
+            "link in one delta": (
+                ["x" * 60 + " https://a.b/c d"],
+                ["x" * 60 + " https://a.b/c d"],
+            ),
             "link late in a long sentence": (
                 ["You can find the full manual and the warranty terms on the "]
                 + [
@@ -558,6 +569,14 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             "步骤如下：\n1. 先烧水。\n2. 再下面\n3. 最后调味": "步骤如下：1，先烧水。2，再下面，3，最后调味",
             # A number that opens the answer is the answer, not a list mark.
             "1969. Apollo 11 landed in July.": "1969, Apollo 11 landed in July.",
+            "2024. 那一年发生了很多事。": "2024，那一年发生了很多事。",
+            # Marks alone are not speech.
+            "……": "",
+            "？": "",
+            "😊": "",
+            "”": "",
+            "[](https://x.y/z)": "",
+            "他说：“你好。”": "他说：“你好。”",
             "First point.\nSecond point": "First point. Second point",
             "https://only.a/link": "",
         }
@@ -1041,7 +1060,7 @@ class EngineTests(Base):
         # 吗; and only the speaker knows what is playing or whether a light is on.
         native += """播放哪吒 播放十万个为什么 我想听历史故事 播放你还要我怎样 播放哪吒的故事
             能把灯关了吗 声音能大一点吗 把灯调暗一点可以吗 灯关了吗 空调开着吗 可以打开灯吗
-            能帮我打开空调吗 麻烦关一下灯 下一集 上一集 换个歌 换个故事 跳过 快进 重播 接着放
+            能帮我打开空调吗 麻烦关一下灯 下一集 上一集 换个歌 跳过 快进 重播 接着放
             再大一点 大一点 小一点 响一点 太大声了 音量三十 三十分钟后停止播放 半小时后关机
             想听周杰伦的歌 随便放首歌 这是什么歌 这是谁唱的 二十分钟后关电视 八点开窗帘""".split()
         native += ["turn off the lights", "play some jazz", "set an alarm for 7"]
@@ -1062,7 +1081,7 @@ class EngineTests(Base):
         # Follow-ups that are as natural after a joke as after a song, a
         # statement that merely has a time and a verb in it, and follow-ups in
         # a conversation about cooking or about the assistant itself.
-        model += """再来一个 下一个 换一个 再来一遍 我明天三点开会 美联储会调高利率吗
+        model += """再来一个 下一个 换一个 换个故事 再来一遍 我明天三点开会 美联储会调高利率吗
             放多少盐 放几勺糖 放冰箱能保存多久 放葱还是放蒜 听说你会讲故事 听说你会唱歌
             来聊聊音乐 我想听详细一点的 我想听更多 大声朗读有什么好处 三点开会
             睡觉前要关空调吗 来点建议 你喜欢什么音乐""".split()
@@ -1089,6 +1108,17 @@ class EngineTests(Base):
         # A device command stays one even after a polite keyword.
         self.assertEqual(keyword.route("请打开空调")[0], ROUTE_NATIVE)
 
+    def test_routing_of_collected_phrases(self):
+        engine, _, _, _ = self.engine()
+        self.assertGreater(len(routing_phrases.NATIVE), 150)
+        self.assertGreater(len(routing_phrases.MODEL), 100)
+        for text in routing_phrases.NATIVE:
+            with self.subTest(text=text):
+                self.assertEqual(engine.route(text)[0], ROUTE_NATIVE)
+        for text in routing_phrases.MODEL:
+            with self.subTest(text=text):
+                self.assertEqual(engine.route(text)[0], ROUTE_MODEL)
+
     async def test_what_the_speaker_played_decides_when_the_wording_does_not(self):
         # No pattern knows a bare title, and "再来一个" follows a joke as
         # naturally as a song. When the built-in assistant has started to play
@@ -1100,14 +1130,19 @@ class EngineTests(Base):
             await engine.idle()
             return store.recent_utterances(1)[0]["route"]
 
-        left_alone = """小猪佩奇第三季 周杰伦 晴天 下一个故事 再来一个 换一个 下一个
+        left_alone = (
+            """小猪佩奇第三季 周杰伦 晴天 下一个故事 再来一个 换一个 下一个 继续
             来点说唱 说好不哭 讲不出再见 讲真的 告白气球 听妈妈的话 读你 背对背拥抱
-            写给黄淮 海底小纵队 我要睡觉了""".split()
+            写给黄淮 海底小纵队 我要睡觉了 换个故事 来点好听的""".split()
+        )
         for text in left_alone:
             with self.subTest(text, plays=True):
                 self.assertEqual(await routed(text, True), ROUTE_NATIVE)
+        self.assertEqual(llm.requests, [])
+        for text in left_alone:
             with self.subTest(text, plays=False):
                 self.assertEqual(await routed(text, False), ROUTE_MODEL)
+                engine._follow_up_until = 0.0  # each one on its own
         # A question, or a request to tell, explain or write something, is for
         # the model whatever the speaker played: the built-in assistant answers
         # "讲个故事" with a recording.
@@ -1118,8 +1153,43 @@ class EngineTests(Base):
         for_the_model += ["tell me a story", "what is this", "Explain black holes"]
         for text in for_the_model:
             with self.subTest(text, plays=True):
+                engine._follow_up_until = 0.0
                 self.assertEqual(await routed(text, True), ROUTE_MODEL)
         self.assertEqual(len(llm.requests), len(left_alone) + len(for_the_model))
+
+    async def test_right_after_an_answer_the_conversation_decides(self):
+        # The model has just told a joke. "再来一个" is for it, even if the
+        # built-in assistant took the words for a request and started a song:
+        # that is paused. Once the speaker has the floor, or later, the same
+        # words are left to it.
+        engine, speaker, llm, store = self.engine(continuous=False)
+
+        async def routed(text, plays=True):
+            await engine.handle(Utterance(text, now_ms(), "好的", native_action=plays))
+            await engine.idle()
+            return store.recent_utterances(1)[0]["route"]
+
+        self.assertEqual(await routed("给我讲个笑话", plays=False), ROUTE_MODEL)
+        for follow_up in ("再来一个", "换一个", "继续", "下一个"):
+            with self.subTest(follow_up):
+                self.assertEqual(await routed(follow_up), ROUTE_MODEL)
+        # A command to the speaker ends that: music plays now.
+        self.assertEqual(await routed("播放音乐"), ROUTE_NATIVE)
+        for about_the_music in ("再来一个", "换一个", "下一个", "小猪佩奇"):
+            with self.subTest(about_the_music):
+                self.assertEqual(await routed(about_the_music), ROUTE_NATIVE)
+        # And so does time: a title said a while after an answer is a request
+        # to the speaker.
+        self.assertEqual(await routed("你好", plays=False), ROUTE_MODEL)
+        self.assertEqual(await routed("晴天"), ROUTE_MODEL)
+        with patch("xiaobrain.engine.FOLLOW_UP_SECONDS", 0.0):
+            self.assertEqual(await routed("你好", plays=False), ROUTE_MODEL)
+            self.assertEqual(await routed("晴天"), ROUTE_NATIVE)
+        # While the model is still answering, what is said is about that.
+        llm.delay = 0.3
+        await engine.handle(Utterance("讲个长故事", now_ms(), ""))
+        await asyncio.sleep(0.05)
+        self.assertEqual(await routed("换一个"), ROUTE_MODEL)
 
     async def test_two_questions_in_one_look_are_both_part_of_the_conversation(self):
         # After a slow poll two utterances arrive together. The first answer
@@ -1136,6 +1206,9 @@ class EngineTests(Base):
         _, messages = llm.requests[-1]
         self.assertIn("看牙医", messages[-1].text)
         self.assertIn("现在几点了", messages[-1].text)
+        # One answer, and no conversation left marked as in use.
+        self.assertEqual(speaker.said, ["好的。"])
+        self.assertEqual(engine.brain._answering, {})
 
     def test_routing_is_quick_whatever_is_said(self):
         engine, _, _, _ = self.engine()

@@ -49,6 +49,9 @@ _URL_TAIL = "=&%/#-_."
 _PAUSES = "，。？！；：、,.!?;:…"
 
 
+_SCHEMES = ("http", "https")
+
+
 def _in_url(buffer: str, index: int) -> bool:
     """Whether the character at ``index`` belongs to a URL."""
     # Up to index + 3, so that the colon of "https://" itself counts.
@@ -99,6 +102,11 @@ def _cut_point(buffer: str) -> int:
                 # buffer the rest of the number may still be on its way.
                 if index + 1 == len(buffer) or buffer[index + 1].isdigit():
                     continue
+            if buffer[index] == ":" and buffer[:index].lower().endswith(_SCHEMES):
+                # The colon of "https://", whether or not the slashes have
+                # arrived yet: cut there, the rest is a link nobody recognises
+                # and it would be read out.
+                continue
             if not _in_url(buffer, index):
                 return index + 1
     if len(buffer) >= _HARD_LIMIT:
@@ -153,7 +161,9 @@ def for_speech(text: str) -> str:
         spoken += line
     text = spoken
     text = re.sub(r"[ ]?，[ ]?", "，", text) if chinese else text.replace("，", ", ")
-    return re.sub(r"(，){2,}", "，", text).strip("，, ")
+    text = re.sub(r"(，){2,}", "，", text).strip("，, ")
+    # Marks alone ("……", "？", an emoji, a stray closing quote) are not speech.
+    return text if any(map(str.isalnum, text)) else ""
 
 
 def _spoken_line(line: str) -> str:

@@ -22,6 +22,9 @@ log = logging.getLogger("xiaobrain.engine")
 MERGE_CHARS = 120
 #: How long to keep silencing the built-in assistant while the model thinks.
 MUTE_SECONDS = 8.0
+#: For this long after the model answered, what is said next is taken as a
+#: follow-up to it, whatever the built-in assistant made of the words.
+FOLLOW_UP_SECONDS = 60.0
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 ROUTE_MODEL = "model"
@@ -78,6 +81,8 @@ class Engine:
         self._handling = asyncio.Lock()
         #: Log entries of answers that are still being written.
         self._closing: set[asyncio.Future[None]] = set()
+        #: Until when (monotonic) the conversation with the model is the context.
+        self._follow_up_until = 0.0
         self.started_ms = 0
         self.answered = 0
         self.state = "starting"
@@ -168,13 +173,16 @@ class Engine:
                 route == ROUTE_MODEL
                 and utterance.native_action
                 and not self._asked.search(query)
+                and not self._in_conversation()
             ):
                 # No pattern knew the wording, but the built-in assistant has
                 # started to play something for it ("小猪佩奇", "下一个故事",
                 # "再来一个" while music plays): answering would pause that
                 # and say it cannot be done. A question, or a request to tell
                 # or explain something ("讲个故事"), stays with the model
-                # whatever the speaker played.
+                # whatever the speaker played, and so does what is said right
+                # after the model's own answer: "再来一个" after its joke is
+                # for the model, even if the speaker took it for a song.
                 route = ROUTE_NATIVE
             self.store.log_utterance(
                 utterance.ts_ms,
@@ -196,6 +204,14 @@ class Engine:
                 # and the first would otherwise never be part of the
                 # conversation.
                 await asyncio.sleep(0)
+            else:
+                # The speaker has the floor: what follows is about what it does.
+                self._follow_up_until = 0.0
+
+    def _in_conversation(self) -> bool:
+        """Whether what is said now most likely follows up on the model's answer."""
+        answering = self._answer is not None and not self._answer.done()
+        return answering or time.monotonic() < self._follow_up_until
 
     async def idle(self) -> None:
         """Wait until the answer in progress, if any, has been spoken."""
@@ -287,6 +303,7 @@ class Engine:
             self.last_error = str(error)
             log.exception("Could not answer %r", query)
         finally:
+            self._follow_up_until = time.monotonic() + FOLLOW_UP_SECONDS
             # Shielded so a second cancellation cannot skip the log entry.
             heard = None if completed else "".join(spoken)
             closing = asyncio.ensure_future(

@@ -823,6 +823,21 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (routes["小猪佩奇第三季"], routes["给我讲个笑话"]), ("native", "model")
         )
+        # Right after the joke, "再来一个" asks for another one, even though
+        # the built-in assistant took it for a request and started a song.
+        asked = len(server.requests)
+        await home.say_to_speaker("再来一个", "好的", plays=True)
+        self.assertEqual(len(server.requests), asked + 1)
+        self.assertIn("再来一个", user_texts(server.requests[-1].body)[-1])
+        # Later, with the conversation over, the same words are the speaker's.
+        home.engine._follow_up_until = 0.0
+        events = len(self.cloud.events)
+        await home.say_to_speaker("再来一个", "好的", plays=True)
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(server.requests), asked + 1)
+        kinds = [kind for kind, _ in self.cloud.events[events:]]
+        self.assertNotIn("pause", kinds)
+        self.assertNotIn("tts", kinds)
 
     async def test_a_server_that_is_not_the_api_is_explained(self):
         async def portal(request):
