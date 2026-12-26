@@ -22,6 +22,7 @@ from xiaobrain.speaker.xiaomi import XiaomiSpeaker
 
 TEST_SENTENCE = "你好，这是一次测试。如果你听到这句话，说明我可以通过音箱说话了。"
 ASK_FOR = "小爱同学，给我讲个故事"
+PLAIN_QUESTION = "小爱同学，今天星期几"
 OK, WARN, FAIL = "ok", "check", "FAILED"
 
 
@@ -74,6 +75,19 @@ async def _wait_for_wake_record(speaker: XiaomiSpeaker, seconds: float) -> bool:
     return heard.text.strip("，。！？,.!? ") == speaker.settings.wake_word
 
 
+async def _next_utterance(speaker: XiaomiSpeaker, seconds: float) -> Utterance | None:
+    """What is said next, not counting the wake word by itself."""
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            heard = await asyncio.wait_for(speaker.listen(), left)
+        except TimeoutError:
+            return None
+        if heard.text.strip("，。！？,.!? ") != speaker.settings.wake_word:
+            return heard
+    return None
+
+
 async def run_check(
     settings: Settings,
     speaker: XiaomiSpeaker,
@@ -83,7 +97,7 @@ async def run_check(
 ) -> bool:
     """Run every step. Returns True when nothing failed."""
     report = Report(out)
-    total = 7
+    total = 8
     pace = speaker.pace
     out("xiaobrain check: trying each part against your real speaker and model.")
 
@@ -170,9 +184,9 @@ async def run_check(
         heard = await asyncio.wait_for(listening, listen_seconds)
         waited = time.monotonic() - asked
         kinds = [a.get("type") for a in heard.raw.get("answers") or []]
-        # For a question this should be one spoken answer. More than that is
-        # taken as something the speaker went on to do (see `native_action`).
-        did = ", read as: the speaker did something itself" * heard.native_action
+        # A request like this one may be answered with a recording, which
+        # the history shows as an audio entry (see `native_action`).
+        did = ", read as: the speaker started to play something" * heard.native_action
         report.result(
             OK,
             title,
@@ -243,9 +257,47 @@ async def run_check(
             "`continuous: false` to stop trying.",
         )
 
-    # 6 and 7. The model: a spoken reply, then a memory extraction.
-    title = "Model reply"
+    # 6. How the history records a plain question. What it shows the speaker
+    # playing is left to the speaker (`native_actions`); a question must not
+    # look like that.
+    title = "A plain question in the history"
     report.step(6, total, title)
+    try:
+        if heard is None:
+            report.result(WARN, title, "skipped, because nothing was heard")
+        else:
+            out(
+                f'      Say this to the speaker now: "{PLAIN_QUESTION}" '
+                f"(waiting up to {listen_seconds:g} s)"
+            )
+            plain = await _next_utterance(speaker, listen_seconds)
+            if plain is None:
+                report.result(WARN, title, "nothing was heard this time; not tried")
+            else:
+                kinds = [a.get("type") for a in plain.raw.get("answers") or []]
+                if plain.native_action:
+                    report.result(
+                        WARN,
+                        title,
+                        f"heard {plain.text!r}; its record has an audio entry "
+                        f"(answer types: {kinds}), which is how the history "
+                        "shows something being played. On this speaker set "
+                        "`native_actions: false`, or questions like this one "
+                        "would be left to the built-in assistant.",
+                    )
+                else:
+                    report.result(
+                        OK,
+                        title,
+                        f"heard {plain.text!r}, recorded as a spoken answer "
+                        f"(answer types: {kinds})",
+                    )
+    except Exception as error:
+        report.result(WARN, title, f"could not be tried: {error}")
+
+    # 7 and 8. The model: a spoken reply, then a memory extraction.
+    title = "Model reply"
+    report.step(7, total, title)
     llm: LLM | None = None
     try:
         llm = llm_factory()
@@ -276,7 +328,7 @@ async def run_check(
         replied = True
 
     title = "Memory extraction"
-    report.step(7, total, title)
+    report.step(8, total, title)
     try:
         if llm is None or not replied:
             # The same cause would fail again; one report of it is enough.

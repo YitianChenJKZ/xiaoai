@@ -303,7 +303,11 @@ async def cmd_say(settings: Settings, text: str) -> None:
     speaker = make_speaker(settings)
     try:
         await speaker.start()
-        await speaker.say(text)
+        if await speaker.say(text) is False:
+            raise ValueError(
+                "there is nothing in that for a voice to say (marks, a link or "
+                "an emoji are left out), so nothing was sent to the speaker"
+            )
     finally:
         await speaker.close()
 

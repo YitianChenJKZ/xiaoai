@@ -945,7 +945,7 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(server.requests), asked + 1)
         self.assertIn("再来一个", user_texts(server.requests[-1].body)[-1])
         # Later, with the conversation over, the same words are the speaker's.
-        home.engine._follow_up_until = 0.0
+        home.engine._more_until = 0.0
         events = len(self.cloud.events)
         await home.say_to_speaker("再来一个", "好的", plays=True)
         await asyncio.sleep(0.2)
@@ -1267,6 +1267,9 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
 
         # From here on the saved token is enough: no account, no password.
         await cli.cmd_say(self.settings(), "你好，我是 Claude")
+        # Nothing a voice can say is not passed off as said.
+        with self.assertRaisesRegex(ValueError, "nothing in that for a voice to say"):
+            await cli.cmd_say(self.settings(), "……")
         self.assertEqual(cloud.spoken, ["你好，我是 Claude"])
 
         out = io.StringIO()
@@ -1548,10 +1551,12 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         speaker.pace = 0.05
         lines: list[str] = []
 
+        said = iter(person if isinstance(person, list) else [person, None])
+
         def out(text: str) -> None:
             lines.append(text)
-            if person and "Say this to the speaker now" in text:
-                asyncio.get_running_loop().call_later(0.05, person)
+            if "Say this to the speaker now" in text and (say := next(said, None)):
+                asyncio.get_running_loop().call_later(0.05, say)
 
         passed = await run_check(
             settings, speaker, lambda: get_llm(settings), out, listen_seconds
@@ -1559,15 +1564,28 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         return passed, "\n".join(lines)
 
     async def test_everything_works(self):
+        # The story is answered with a recording, as on a real speaker; the
+        # plain question with words only.
+        story = "从前有座山，山里有座庙"
         passed, report = await self.check(
-            person=lambda: self.cloud.hear("给我讲个故事", "从前有座山，山里有座庙")
+            person=[
+                lambda: self.cloud.hear("给我讲个故事", story, plays=True),
+                lambda: self.cloud.hear("今天星期几", "今天是星期六"),
+            ]
         )
         self.assertTrue(passed, report)
         self.assertIn("Result: everything works", report)
-        self.assertEqual(report.count("      ok:"), 7, report)
+        self.assertEqual(report.count("      ok:"), 8, report)
         self.assertIn("using '小爱音箱Pro', model LX06", report)
         self.assertIn("heard '给我讲个故事'", report)
-        self.assertIn("answer types: ['TTS']", report)
+        self.assertIn(
+            "answer types: ['TTS', 'AUDIO'], read as: the speaker started to play",
+            report,
+        )
+        self.assertIn(
+            "heard '今天星期几', recorded as a spoken answer (answer types: ['TTS'])",
+            report,
+        )
         self.assertIn("it stopped talking when paused", report)
         self.assertIn("appeared in the history as the wake word", report)
         self.assertIn("said '你好呀。'", report)
@@ -1589,7 +1607,32 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FAILED: Claude rejected the API key", report)
         self.assertIn("Result: 2 part(s) failed: Hearing, Model reply.", report)
         # The parts that do not depend on those still ran.
-        self.assertIn("[5/7] Re-opening the microphone", report)
+        self.assertIn("[5/8] Re-opening the microphone", report)
+
+    async def test_a_speaker_whose_history_reads_differently_is_pointed_out(self):
+        # Routing leaves to the speaker what the history shows it playing. On
+        # a speaker that records a plain question that way, questions would
+        # go unanswered: the check has to say so, with the way out.
+        passed, report = await self.check(
+            person=[
+                lambda: self.cloud.hear("给我讲个故事", "从前有座山", plays=True),
+                lambda: self.cloud.hear("今天星期几", "今天是星期六", plays=True),
+            ]
+        )
+        self.assertTrue(passed, report)
+        self.assertIn(
+            "check: heard '今天星期几'; its record has an audio entry", report
+        )
+        self.assertIn("set `native_actions: false`", report)
+        self.assertIn(
+            "Result: nothing failed; look at the notes for: A plain question", report
+        )
+        # Said only once: the second sentence was never spoken.
+        passed, report = await self.check(
+            person=lambda: self.cloud.hear("给我讲个故事", "从前有座山")
+        )
+        self.assertTrue(passed, report)
+        self.assertIn("check: nothing was heard this time; not tried", report)
 
     async def test_without_a_login_it_says_what_to_do(self):
         passed, report = await self.check(account="", password="")

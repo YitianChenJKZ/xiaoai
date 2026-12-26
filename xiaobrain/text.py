@@ -35,6 +35,8 @@ _LIST_MARK = re.compile(r"(?m)^[ \t]*[-+*•][ \t]+")
 #: "1. " at the start of a line. The number is kept and read with a pause:
 #: it may number a step, or be the answer itself ("1969. Apollo 11 landed").
 _NUMBERED = re.compile(r"(?m)^[ \t]*(\d+)[.)][ \t]+")
+#: The same inside a line: "三个建议：1. 多喝水；2. 多运动".
+_NUMBERED_INLINE = re.compile(r"(?<=[\s：:；;，,。！？!?、])(\d{1,2})[.)][ \t]{1,3}")
 _SPACES = re.compile(r"[ \t\r\f\v]+")
 # Symbols between two numbers are read as words, never dropped: "8~10" must
 # not become "810". Only on one line: "2\n* 3" is a list, not a product.
@@ -67,6 +69,35 @@ def _in_url(buffer: str, index: int) -> bool:
     return False
 
 
+def _numbers_an_item(buffer: str, index: int) -> bool:
+    """Whether the full stop at ``index`` follows the "1" or "a" of a list.
+
+    A line that starts "1. 先烧水", and "我有三个建议：1. 多喝水；2. 多运动":
+    cut there, the number would be said by itself, a breath away from its
+    item. After a word of a sentence the number ends it ("The answer is 5."),
+    and so does a year ("…in 1969. Then…").
+    """
+    line = buffer[buffer.rfind("\n", 0, index) + 1 : index]
+    if line.strip().isdigit():
+        return True  # the line begins with it, whatever its length
+    start = index
+    while start > 0 and index - start < 3 and _word_char(buffer[start - 1]):
+        start -= 1
+    token = buffer[start:index]
+    short = (token.isdigit() and len(token) <= 2) or (
+        len(token) == 1 and token.isalpha()
+    )
+    if not short or _word_char(buffer[start - 1]) or buffer[start - 1] in ".,":
+        return False  # a longer number or word, or the end of "3.14"
+    lead = buffer[:start].rstrip(" \t")[-1:]
+    # After a clause mark or Chinese text it numbers what follows.
+    return not _word_char(lead)
+
+
+def _word_char(char: str) -> bool:
+    return bool(char) and char.isascii() and char.isalnum()
+
+
 def _ends_sentence(buffer: str, index: int) -> bool:
     char = buffer[index]
     if char in _HARD_STOPS:
@@ -77,8 +108,7 @@ def _ends_sentence(buffer: str, index: int) -> bool:
         # and neither does the "1." that numbers a list item.
         if not following.isspace():
             return False
-        line = buffer[buffer.rfind("\n", 0, index) + 1 : index]
-        return not line.strip().isdigit()
+        return not _numbers_an_item(buffer, index)
     if char in _ASCII_STOPS:
         if following and (following.isascii() and following.isalnum()):
             return False  # "a?b=1": a query string, not a question
@@ -145,6 +175,7 @@ def for_speech(text: str) -> str:
     text = _QUOTE.sub("", text)
     text = _LIST_MARK.sub("", text)
     text = _NUMBERED.sub(r"\1，", text)
+    text = _NUMBERED_INLINE.sub(r"\1，", text)
     text = _BOLD.sub(r"\2", text)
     text = _EMPHASIS.sub(r"\1", text)
     text = _STRIKE.sub(r"\1", text)

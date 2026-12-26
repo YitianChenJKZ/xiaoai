@@ -149,7 +149,7 @@ class Evenings(unittest.IsolatedAsyncioTestCase):
                     # otherwise what the speaker plays must be left alone.
                     said, events = rng.choice(PLAYS), len(cloud.events)
                     if rng.random() < 0.6:
-                        home.engine._follow_up_until = 0.0  # a while later
+                        home.engine._more_until = 0.0  # a while later
                     await home.say_to_speaker(said, "好的", plays=True)
                     logged = home.store.recent_utterances(5)
                     route = [u["route"] for u in logged if u["query"] == said][-1]

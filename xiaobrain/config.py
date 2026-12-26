@@ -33,22 +33,31 @@ _MEDIA = (
     "的歌|的音乐|的专辑|歌曲|音乐|歌|相声|评书|广播|电台|儿歌|白噪音|故事|戏曲|新闻"
 )
 _NUMBER = r"[\d一二两三四五六七八九十百半]"
-#: Words that make an utterance a question whatever else is in it. For where
-#: nothing but the wording is known; 哪吒 is a name. A bare 吗 is not among
-#: them, because a polite command ends in one ("能把灯关了吗").
-ASKING = (
-    "为什么|为何|怎么|怎样|如何|什么|哪(?!吒)|谁|多少|多久|是不是|有没有|会不会|呢$"
-)
+#: What the assistant performs on request. Asked for one of these, the model
+#: tells it, also when the built-in assistant answers with a recording.
+PIECES = "笑话|故事|诗|古诗|唐诗|宋词|谜语|绕口令|顺口溜|对联|童话|寓言|段子|冷知识"
+_KINDLY = "(请|麻烦|你|帮我|给我|跟我|和我|给大家|能不能|可不可以|可以|再)*"
 #: A request to the assistant to tell, explain or write something, by its
-#: shape: a verb of speaking with a measure word ("讲个故事", "再讲一个",
-#: "说说你的看法"), not just the character (a song is called "说好不哭").
+#: shape: a verb of speaking with a measure word or with something to tell
+#: ("讲个故事", "再讲一个", "背古诗", "说说你的看法"), not just the character
+#: (a song is called "说好不哭"). Titles are full of question words, so those
+#: are not part of it ("十万个为什么", "What a wonderful world").
 TELLING = (
-    r"^(请|麻烦|你|帮我|给我|跟我|和我|给大家|能不能|可不可以|可以|再)*"
-    r"(讲|说|聊|谈|念|背|读)(一)?(个|段|首|点|些|下|讲|说|聊|谈|读|念)"
+    rf"^{_KINDLY}(讲|说|聊|谈|念|背|读)(一)?(个|段|首|点|些|下|讲|说|聊|谈|读|念)"
+    rf"|^{_KINDLY}(讲|说|念|背|读|朗诵|编)(一?[个首段篇则])?.{{0,6}}({PIECES})"
     r"|^(请|麻烦|你|帮我|给我)*(写|编|作)(一)?(首|篇|个|段|封|句)"
-    r"|告诉我|解释|介绍一?下|翻译|推荐|帮我(想|写|算|查|分析|总结)"
-    r"|^(please )?(tell|explain|describe|translate|write|teach|recommend|"
-    r"what|why|how|who|when|where|which)\b"
+    r"|告诉我|解释|介绍一?下|翻译|帮我(想|写|算|查|分析|总结)"
+    r"|^(please )?(tell me (a|an|the|about|some|something)|explain|describe|"
+    r"translate|write)\b"
+)
+#: "Another one", "the next one", "go on": said right after the model told
+#: something on request, they ask it for more, whatever they would mean while
+#: music plays. The whole utterance, so that "下一个故事" is not one.
+FOLLOW_UP = (
+    r"^(再|又|还)?(来|讲|说|背|念|读|要|听|换|下|上)(一)?(个|首|段|曲|章|集|篇|则|遍)"
+    r"(别的)?(吧|呗)?$"
+    r"|^(继续|接着|继续讲|继续说|接着讲|接着说|然后呢|还有吗|还有呢|再来|换首别的|"
+    r"跳过|重播|再放一遍)(吧|呗)?$"
 )
 # A command does not ask about something. "关灯" is one, "关灯玩手机伤眼睛吗"
 # and "空调的工作原理是什么" are for the model, so the open-ended command

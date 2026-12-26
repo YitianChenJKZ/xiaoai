@@ -46,11 +46,13 @@ somewhere, and a cloud host means it is not a box in your home.
   and weather. Which phrases stay with it is configurable (`native_patterns`).
   When the wording is not recognised but the speaker has started to play
   something for it (a bare title, "再来一个" while music plays), xiaobrain
-  leaves that alone as well, unless it was a question, a request to tell or
-  explain something ("讲个故事" is answered by the model), or said within a
-  minute of the model's own answer ("再来一个" after its joke). The log says so
-  (`-> native (the speaker has started to play something for it)`); if that
-  line shows up for plain questions on your speaker, set `native_actions: false`.
+  leaves that alone as well, unless it was a request to tell or explain
+  something ("讲个故事" is answered by the model). The log says so
+  (`-> native (the speaker has started to play something for it)`), and
+  `native_actions: false` switches this off.
+- Right after the model told a story, a poem or a joke, "再来一个", "下一首",
+  "换一个" and "继续" ask it for another one, for a minute or until something
+  is said to the speaker itself.
 - Talking over an answer stops it. The log records how much was actually spoken.
 - When the model cannot answer (no credit, network trouble, a declined
   question, no reply within `reply_timeout`), the speaker says so briefly
@@ -96,9 +98,9 @@ or `OPENAI_API_KEY` together with `--provider openai`.
 pdm run xiaobrain check
 ```
 
-It makes the speaker say a sentence, asks you to say one to the speaker, tries
-to silence the built-in answer and to re-open the microphone, and asks the
-model for a reply. Each step reports `ok`, `check` (works, with a note) or
+It makes the speaker say a sentence, asks you to say two sentences to the
+speaker, tries to silence the built-in answer and to re-open the microphone,
+and asks the model for a reply. Each step reports `ok`, `check` (works, with a note) or
 `FAILED` with what to do. The same parts can also be tried one at a time:
 
 ```shell

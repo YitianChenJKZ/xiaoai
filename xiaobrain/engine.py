@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any
 
 from xiaobrain.brain import Brain, PendingReply
-from xiaobrain.config import ASKING, TELLING, Settings
+from xiaobrain.config import FOLLOW_UP, PIECES, TELLING, Settings
 from xiaobrain.llm.base import LLMError, LLMRefused
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import Store
@@ -22,9 +22,11 @@ log = logging.getLogger("xiaobrain.engine")
 MERGE_CHARS = 120
 #: How long to keep silencing the built-in assistant while the model thinks.
 MUTE_SECONDS = 8.0
-#: For this long after the model answered, what is said next is taken as a
-#: follow-up to it, whatever the built-in assistant made of the words.
+#: For this long after the model told something on request, "another one" and
+#: the like ask it for more, whatever the built-in assistant makes of the words.
 FOLLOW_UP_SECONDS = 60.0
+#: Marks at the end of an utterance that say nothing about who it is for.
+END_MARKS = "。！？.!?～~ "
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 ROUTE_MODEL = "model"
@@ -74,15 +76,22 @@ class Engine:
         self.speaker = speaker
         self._native = [re.compile(p, re.IGNORECASE) for p in settings.native_patterns]
         # Wording that is for the model whatever the speaker went on to play.
-        self._asked = re.compile(f"{ASKING}|{TELLING}", re.IGNORECASE)
+        self._telling = re.compile(TELLING, re.IGNORECASE)
+        self._follow_up = re.compile(FOLLOW_UP)
+        self._piece = re.compile(f"{TELLING}|{PIECES}", re.IGNORECASE)
         self._answer: asyncio.Task[None] | None = None
         #: Held while an utterance is being dealt with, so `idle` sees the answer
         #: it started and not the one it replaced.
         self._handling = asyncio.Lock()
         #: Log entries of answers that are still being written.
         self._closing: set[asyncio.Future[None]] = set()
-        #: Until when (monotonic) the conversation with the model is the context.
-        self._follow_up_until = 0.0
+        #: Until when (monotonic) "another one" means another one from the
+        #: model, and whether the answer under way is to a request for a piece.
+        self._more_until = 0.0
+        self._telling_now = False
+        #: Set while an answer is being stopped for an utterance that is the
+        #: speaker's: the person did not ask for something else, but for quiet.
+        self._cut_for_speaker = False
         self.started_ms = 0
         self.answered = 0
         self.state = "starting"
@@ -109,7 +118,8 @@ class Engine:
                 return ROUTE_NATIVE, query
             if not query:
                 return ROUTE_IGNORE, ""
-        if any(pattern.search(query) for pattern in self._native):
+        plain = query.rstrip(END_MARKS)
+        if any(pattern.search(plain) for pattern in self._native):
             # A device command stays one even after a polite keyword.
             return ROUTE_NATIVE, query
         return ROUTE_MODEL, query
@@ -169,22 +179,34 @@ class Engine:
     async def handle(self, utterance: Utterance) -> None:
         async with self._handling:
             route, query = self.route(utterance.text)
+            plain = query.rstrip(END_MARKS)
             why = ""
-            if (
+            more = (
+                # In keyword mode only what was addressed to the model.
+                (route == ROUTE_MODEL or self.settings.mode == "all")
+                and route != ROUTE_IGNORE
+                and bool(self._follow_up.search(plain))
+                and self._after_a_piece()
+            )
+            if more:
+                # "再来一首" after the poem the model recited asks for another
+                # poem, although the same words skip a song while music plays
+                # (a command to the speaker ends this).
+                if route == ROUTE_NATIVE:
+                    why = " (after what the model has just told)"
+                route = ROUTE_MODEL
+            elif (
                 route == ROUTE_MODEL
                 and utterance.native_action
                 and self.settings.native_actions
-                and not self._asked.search(query)
-                and not self._in_conversation()
+                and not self._telling.search(plain)
             ):
                 # No pattern knew the wording, but the built-in assistant has
-                # started to play something for it ("小猪佩奇", "下一个故事",
-                # "再来一个" while music plays): answering would pause that
-                # and say it cannot be done. A question, or a request to tell
-                # or explain something ("讲个故事"), stays with the model
-                # whatever the speaker played, and so does what is said right
-                # after the model's own answer: "再来一个" after its joke is
-                # for the model, even if the speaker took it for a song.
+                # started to play something for it: a bare title ("小猪佩奇",
+                # "十万个为什么"), "再来一个" while music plays, "有什么好听的
+                # 歌". Answering would pause that and say it cannot be done.
+                # A request to tell or explain something ("讲个故事", which the
+                # built-in assistant answers with a recording) is the model's.
                 route = ROUTE_NATIVE
                 why = " (the speaker has started to play something for it)"
             self.store.log_utterance(
@@ -198,10 +220,16 @@ class Engine:
             if route == ROUTE_IGNORE:
                 return
             # Anything a person says ends the answer in progress.
-            await self._stop(self._answer)
+            self._cut_for_speaker = route == ROUTE_NATIVE
+            try:
+                await self._stop(self._answer)
+            finally:
+                self._cut_for_speaker = False
             self._answer = None
             if route == ROUTE_MODEL:
-                self._answer = asyncio.create_task(self._respond(query))
+                piece = more or bool(self._piece.search(plain))
+                self._telling_now = piece
+                self._answer = asyncio.create_task(self._respond(query, piece))
                 # Let it log the question before anything can cancel it: two
                 # utterances that arrive in one poll are handled back to back,
                 # and the first would otherwise never be part of the
@@ -209,12 +237,12 @@ class Engine:
                 await asyncio.sleep(0)
             else:
                 # The speaker has the floor: what follows is about what it does.
-                self._follow_up_until = 0.0
+                self._more_until = 0.0
 
-    def _in_conversation(self) -> bool:
-        """Whether what is said now most likely follows up on the model's answer."""
+    def _after_a_piece(self) -> bool:
+        """Whether the model is telling something asked for, or just has."""
         answering = self._answer is not None and not self._answer.done()
-        return answering or time.monotonic() < self._follow_up_until
+        return (answering and self._telling_now) or time.monotonic() < self._more_until
 
     async def idle(self) -> None:
         """Wait until the answer in progress, if any, has been spoken."""
@@ -248,7 +276,7 @@ class Engine:
             pass
 
     # --- answering ------------------------------------------------------
-    async def _respond(self, query: str) -> None:
+    async def _respond(self, query: str, piece: bool = False) -> None:
         outbox = _Outbox()
         pending: PendingReply | None = None
         producer: asyncio.Task[None] | None = None
@@ -256,6 +284,7 @@ class Engine:
         spoken: list[str] = []
         completed = False
         failed = ""
+        stopped = False
         #: Set when xiaobrain is about to speak: the silencing has to end.
         ours = asyncio.Event()
         try:
@@ -301,16 +330,20 @@ class Engine:
             await self._quiet(mute, ours)
             await self._apologise(query, refused=False)
         except asyncio.CancelledError:
+            stopped = self._cut_for_speaker
             raise
         except Exception as error:  # nothing here may end the listening loop
             self.last_error = str(error)
             log.exception("Could not answer %r", query)
         finally:
-            self._follow_up_until = time.monotonic() + FOLLOW_UP_SECONDS
+            # "Another one" follows only what the model really told: not an
+            # apology, and not an answer nobody heard a word of.
+            told = piece and not failed and (completed or bool(spoken))
+            self._more_until = time.monotonic() + FOLLOW_UP_SECONDS if told else 0.0
             # Shielded so a second cancellation cannot skip the log entry.
             heard = None if completed else "".join(spoken)
             closing = asyncio.ensure_future(
-                self._finish(pending, producer, mute, heard, failed)
+                self._finish(pending, producer, mute, heard, failed, stopped)
             )
             self._closing.add(closing)
             closing.add_done_callback(self._closing.discard)
@@ -342,6 +375,7 @@ class Engine:
         mute: asyncio.Task[None] | None,
         heard: str | None,
         failed: str,
+        stopped: bool = False,
     ) -> None:
         for task in (mute, producer):
             if task and not task.done():
@@ -353,6 +387,11 @@ class Engine:
         if pending:
             try:
                 pending.commit(heard, failed)
+                if stopped and not (heard or "").strip():
+                    # Stopped by a word to the speaker ("停", "打开灯") before
+                    # anything was said: the question is not asked again
+                    # together with whatever is asked next.
+                    pending.set_aside()
             except Exception:
                 log.exception("Could not log the answer")
 

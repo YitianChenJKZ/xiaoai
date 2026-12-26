@@ -355,6 +355,16 @@ class PendingReply:
         self.usage: dict[str, Any] = {}
         self._committed = False
 
+    def set_aside(self) -> None:
+        """The person stopped this answer before a word of it was said.
+
+        The questions it was for are not asked again along with the next one.
+        They stay in the log and in what memory is made from, so that a
+        "记住…" is not lost.
+        """
+        for turn_id in self.carried:
+            self.brain.store.mark_turn(turn_id, set_aside=True)
+
     async def pieces(self) -> AsyncIterator[str]:
         """The reply, regrouped into pieces that are ready to be spoken."""
         llm = self.brain.llm

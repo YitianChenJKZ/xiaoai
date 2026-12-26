@@ -41,7 +41,7 @@ from xiaobrain.config import Settings
 from xiaobrain.llm.base import LLM, ChatMessage, LLMError, SystemBlock
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import Store, now_ms
-from xiaobrain.text import estimate_tokens
+from xiaobrain.text import estimate_tokens, for_speech
 
 TOKEN = "s3cret-admin-token"
 BOUNDARY = "----xiaobrainTestBoundary"
@@ -99,10 +99,13 @@ class FakeSpeaker(Speaker):
     async def listen(self) -> Utterance:
         raise EOFError
 
-    async def say(self, text: str) -> None:
+    async def say(self, text: str) -> bool:
         if self.fail:
             raise self.fail
+        if not for_speech(text):
+            return False  # as the real speaker: nothing in it for a voice
         self.said.append(text)
+        return True
 
     async def interrupt(self) -> None:
         pass
@@ -1041,6 +1044,16 @@ class SpeakerTests(AdminCase):
         self.assertEqual((status, data), (200, {"ok": True}))
         self.assertEqual(self.speaker.said, ["测试一下"])
         self.assertEqual(self.store.stats()["turns"], 0)  # not a conversation
+
+    async def test_say_tells_when_there_was_nothing_to_say(self):
+        # Marks, a link or an emoji are left out of what a voice says; with
+        # nothing else in the text, "ok" would be a wrong answer.
+        for text in ("……", "https://www.mi.com/service", "😊", "？"):
+            with self.subTest(text):
+                status, data = await self.call("POST", "/api/say", json={"text": text})
+                self.assertEqual(status, 400)
+                self.assertIn("nothing in that for a voice to say", data["error"])
+        self.assertEqual(self.speaker.said, [])
 
     async def test_say_reports_why_the_speaker_did_not(self):
         for failure, shown in (

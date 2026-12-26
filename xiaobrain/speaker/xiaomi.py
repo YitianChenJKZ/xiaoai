@@ -909,16 +909,16 @@ def _native_answer(record: dict[str, Any]) -> str:
 
 
 def _native_action(record: dict[str, Any]) -> bool:
-    """Whether the built-in assistant did more than speak an answer.
+    """Whether the built-in assistant started to play something.
 
-    A spoken answer is one entry of type TTS or LLM. A request it carried out
-    by playing something comes with more: music is a spoken line and an audio
-    entry. (As other software for this history reads it; `xiaobrain check`
-    prints the types it sees on a real speaker.)
+    A spoken answer is one entry of type TTS or LLM. Music comes as a spoken
+    line and an audio entry (as other software for this history reads it;
+    `xiaobrain check` prints the types it sees on a real speaker). Only an
+    audio entry counts: an entry of some other kind, such as a card on a
+    speaker with a screen, says nothing about playing.
     """
-    kinds = [
-        str(answer.get("type", "")).upper()
+    return any(
+        "AUDIO" in str(answer.get("type", "")).upper()
         for answer in record.get("answers") or []
         if isinstance(answer, dict)
-    ]
-    return bool(kinds) and (len(kinds) > 1 or kinds[0] not in SPOKEN_ANSWERS)
+    )

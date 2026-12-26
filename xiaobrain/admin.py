@@ -54,6 +54,10 @@ RUNNING: web.AppKey[set[tuple[asyncio.Task[Any], asyncio.Future[None]]]] = web.A
     "running", set
 )
 
+NOTHING_TO_SAY = (
+    "There is nothing in that for a voice to say (marks, a link or an emoji "
+    "are left out), so nothing was sent to the speaker."
+)
 NO_TOKEN = (
     "The admin API is switched off because admin_token is not configured. "
     "Set admin_token in the settings file, or XIAOBRAIN_ADMIN_TOKEN, and restart."
@@ -552,12 +556,14 @@ class _Admin:
             raise ApiError(503, "No speaker is attached to this service.")
         text = _text(await _body(request), limit=MAX_SAY_CHARS)
         try:
-            await self.speaker.say(text)
+            said = await self.speaker.say(text)
         except Exception as error:  # this call exists to show such failures
             log.warning("The speaker test failed", exc_info=True)
             raise ApiError(
                 502, f"The speaker did not say it: {_reason(error)}"
             ) from error
+        if said is False:
+            raise ApiError(400, NOTHING_TO_SAY)
         return _json({"ok": True})
 
 
