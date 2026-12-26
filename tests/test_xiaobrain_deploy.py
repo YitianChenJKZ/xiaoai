@@ -563,6 +563,74 @@ class DeployScript(unittest.TestCase):
                 self.assertNotRegex(log, "put-parameter|create|cloudformation deploy")
 
 
+class OnServer(unittest.TestCase):
+    """deploy/aws/on-server, with stand-ins for aws and for the server."""
+
+    def run_it(self, *args, status="Success"):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            (Path(tmp) / "aws").write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "what = ' '.join(sys.argv)\n"
+                "print(json.dumps(\n"
+                "    {'Stacks': [{'Outputs': [{'OutputKey': 'InstanceId',"
+                " 'OutputValue': 'i-1'}]}]} if 'describe-stacks' in what else\n"
+                "    {'Command': {'CommandId': 'c-1'}} if 'send-command' in what else\n"
+                f"    {{'Status': {status!r}, 'StandardOutputContent': 'out',"
+                " 'StandardErrorContent': ''}))\n"
+            )
+            (Path(tmp) / "aws").chmod(0o755)
+            notes = Path(tmp) / "妈妈 notes.md"
+            notes.write_text("备用钥匙在花盆下面。", encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, str(ROOT / "deploy/aws/on-server")]
+                + [str(notes) if a == "FILE" else a for a in args],
+                capture_output=True,
+                text=True,
+                env={"PATH": tmp, "ON_SERVER_PAUSE": "0"},
+            )
+            calls = log.read_text().splitlines() if log.exists() else []
+        return done, [json.loads(line) for line in calls]
+
+    def sent(self, calls):
+        call = next(c for c in calls if "send-command" in c)
+        return json.loads(call[call.index("--parameters") + 1])["commands"][0]
+
+    def test_a_document_arrives_whole(self):
+        done, calls = self.run_it("doc", "add", "FILE")
+        self.assertEqual((done.returncode, done.stdout), (0, "out"), done.stderr)
+        # Run what the server would run, with a docker that stands for the
+        # container.
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text(
+                '#!/bin/bash\nif [ "$2" = -i ]; then cat; else printf "%s|" "$@"; fi\n'
+            )
+            docker.chmod(0o755)
+            path = f"{tmp}:{os.environ['PATH']}"
+            ran = subprocess.run(
+                ["sh", "-c", self.sent(calls)],
+                capture_output=True,
+                text=True,
+                env={"PATH": path},
+            )
+        self.assertIn("备用钥匙在花盆下面。", ran.stdout)
+        self.assertIn("doc|add|/tmp/upload|--name|妈妈 notes.md|", ran.stdout)
+
+    def test_other_commands(self):
+        done, calls = self.run_it("quiet", "5")
+        self.assertIn("/xiaobrain/XIAOBRAIN_IDLE_VOLUME", calls[0])
+        self.assertIn("systemctl restart xiaobrain", self.sent(calls))
+        _, calls = self.run_it("memory", "add", "a; rm -rf /")
+        self.assertTrue(self.sent(calls).endswith("memory add 'a; rm -rf /'"))
+        self.assertEqual(self.run_it("log", status="Failed")[0].returncode, 1)
+        for wrong in ((), ("quiet",), ("doc", "add"), ("run",)):
+            done, calls = self.run_it(*wrong)
+            self.assertEqual((done.returncode, calls), (2, []), wrong)
+
+
 class BuildContext(unittest.TestCase):
     """`fly deploy` and older Docker builders upload the whole directory, and
     the root Dockerfile copies all of it into the image."""

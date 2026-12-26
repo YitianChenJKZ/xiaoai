@@ -6,9 +6,10 @@ Nothing is reachable from the internet: you open the admin page through an SSM
 tunnel.
 
 This template passes `cfn-lint`, and the repository's tests run its start-up
-script with stand-in commands (`tests/test_xiaobrain_deploy.py`), but it has not
-been deployed to a real AWS account from this repository's test setup. Treat
-the first deployment as the test.
+script with stand-in commands (`tests/test_xiaobrain_deploy.py`). It has been
+deployed to one real AWS account with the script below, where a real speaker was
+answered from the server. Updating, a reboot and a replaced instance have only
+been tried with stand-ins.
 
 Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 12 GB of disk and
 the public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough
@@ -30,6 +31,17 @@ git clone -b claude/gracious-cannon-elja5p https://github.com/YitianChenJKZ/xiao
 Delete the uploaded file afterwards (`rm ~/mi.token`): it is a login to your
 Xiaomi account. To remove everything again, delete the stack `xiaobrain` in
 CloudFormation; the memory disk is kept as a snapshot.
+
+Afterwards, `on-server` next to it runs xiaobrain's own commands on the server,
+for example to add a document or to turn the speaker down between answers:
+
+```shell
+python3 xiaoai/deploy/aws/on-server doc add family-notes.md
+```
+
+```shell
+python3 xiaoai/deploy/aws/on-server quiet 5
+```
 
 ## Step by step
 
