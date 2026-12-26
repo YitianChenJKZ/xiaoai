@@ -154,40 +154,50 @@ class ClaudeLLM(LLM):
             raise LLMError(f"Claude returned no text (stop reason: {reason}).{hint}")
 
     async def extract(self, system: str, prompt: str, schema: type[SchemaT]) -> SchemaT:
+        # The schema is sent as the output format and the answer is validated
+        # here, after a look at the stop reason: a request declined part way
+        # leaves half a JSON document, which is a refusal, not bad output.
+        output_format = {
+            "type": "json_schema",
+            "schema": anthropic.transform_schema(schema),
+        }
         request: dict[str, Any] = {
             "model": self.memory_model,
             "max_tokens": 16000,
             "system": system,
             "messages": [{"role": "user", "content": prompt}],
-            "output_format": schema,
+            "output_config": {**self._output_config(), "format": output_format},
         }
-        if config := self._output_config():
-            request["output_config"] = config
         try:
             if self._falls_back(self.memory_model):
                 # Background work needs its own fallback: a conversation the
                 # first model declines to read would never become memory.
-                response = await self.client.beta.messages.parse(
+                response = await self.client.beta.messages.create(
                     **request, betas=[FALLBACK_BETA], fallbacks="default"
                 )
             else:
-                response = await self.client.messages.parse(**request)
+                response = await self.client.messages.create(**request)
+            self.last_usage = _usage(response)
+            reason = response.stop_reason
+            text = "".join(b.text for b in response.content if b.type == "text")
         except anthropic.AnthropicError as error:
             raise _translate(error) from error
-        except (pydantic.ValidationError, ValueError) as error:
-            # A reply that was cut off or did not match the schema.
-            raise LLMError(f"Claude returned unusable structured output: {error}")
         except NOT_THE_API as error:
             raise _not_the_api(error) from error
-        self.last_usage = _usage(response)
-        if response.stop_reason == "refusal":
+        if reason == "refusal":
             category = getattr(response.stop_details, "category", None)
             raise LLMRefused(f"Claude declined this request (category: {category})")
-        if response.stop_reason != "end_turn" or response.parsed_output is None:
+        if reason != "end_turn" or not text.strip():
+            raise LLMError(f"No structured output (stop reason: {reason})")
+        try:
+            return schema.model_validate_json(text)
+        except pydantic.ValidationError as error:
+            problem = error.errors()[0]
+            where = ".".join(str(part) for part in problem["loc"]) or "the answer"
             raise LLMError(
-                f"No structured output (stop reason: {response.stop_reason})"
-            )
-        return response.parsed_output
+                f"Claude returned unusable structured output: {where}: "
+                f"{problem['msg']}"
+            ) from error
 
     async def close(self) -> None:
         await self.client.close()

@@ -11,6 +11,7 @@ import json
 import re
 import socket
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -546,8 +547,29 @@ class DocumentTests(AdminCase):
         self.settings.document_token_budget = 50
         form = browser_form(("file", "manual.pdf", tiny_pdf("x" * 500)))
         status, data = await self.call("POST", "/api/documents", **form)
-        self.assertEqual(status, 415)
+        self.assertEqual(status, 413)
         self.assertIn("more text than can be kept", data["error"])
+        self.assertEqual(self.store.documents(), [])
+
+    async def test_a_text_file_far_over_the_budget_is_refused_before_it_is_measured(
+        self,
+    ):
+        # Twelve megabytes of Chinese text: decoding it and counting its
+        # characters one by one took half a gigabyte, enough to get a small
+        # host's whole service killed. It is refused by its size alone.
+        book = ("很久很久以前，有一个小村庄。" * 300_000).encode()
+        self.assertGreater(len(book), 12_000_000)
+        form = browser_form(("file", "book.txt", book))
+        started = time.perf_counter()
+        status, data = await self.call(
+            "POST",
+            "/api/documents",
+            data=io.BytesIO(form["data"]),
+            headers=form["headers"],
+        )
+        self.assertEqual(status, 413)
+        self.assertIn("more text than can be kept", data["error"])
+        self.assertLess(time.perf_counter() - started, 3.0)
         self.assertEqual(self.store.documents(), [])
 
     async def test_names_and_notes_have_a_length_limit(self):

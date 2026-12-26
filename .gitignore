@@ -144,3 +144,5 @@ xiao_config.yaml
 xiaobrain-data/
 xiaobrain.yaml
 deploy/xiaobrain.env
+# Any other file of settings for a container: they hold tokens and keys.
+*.env

@@ -15,7 +15,7 @@ from fakes.pdf import locked_pdf, tiny_pdf
 
 from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
 from xiaobrain.config import Settings
-from xiaobrain.documents import NotADocument, document_text
+from xiaobrain.documents import NotADocument, TooMuchText, document_text
 from xiaobrain.engine import ROUTE_IGNORE, ROUTE_MODEL, ROUTE_NATIVE, Engine
 from xiaobrain.llm.base import LLM, LLMError, LLMRefused
 from xiaobrain.prompt import build_messages, build_system
@@ -184,7 +184,7 @@ class SettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "c.yaml"
             path.write_text(
-                "admin_token: 0612\n"
+                "admin_token: 06120612\n"
                 "password: 00123456\n"
                 "account: +8613800138000\n"
                 "mi_did: 123456789\n"
@@ -207,7 +207,7 @@ class SettingsTests(unittest.TestCase):
             typed = Settings.load(path, env={})
             self.assertEqual(
                 (typed.admin_token, typed.password, typed.account, typed.mi_did),
-                ("0612", "00123456", "+8613800138000", "123456789"),
+                ("06120612", "00123456", "+8613800138000", "123456789"),
             )
             self.assertEqual(
                 (typed.device_name, typed.wake_word), ("2024-01-01", "12:30")
@@ -244,22 +244,45 @@ class SettingsTests(unittest.TestCase):
                 "? [a, b]\n: c\n": "cannot be read as settings",
                 "provider: [claude\n": "cannot be read as settings",
                 "- just\n- a list\n": "expected a mapping",
+                # A token nobody could have meant, or one that is guessed in a
+                # moment: there is no limit on wrong guesses.
+                "admin_token: 0\n": "admin_token '0' reads as a switch",
+                "admin_token: abc123\n": "admin_token must be at least 8 characters",
+                # YAML would read these as the password `Summer` and the token
+                # `K7`, and nothing afterwards shows what went missing.
+                "password: Summer #2024\n": "`password` has a # after its value",
+                "admin_token: K7 #pQ9x2LmZ\n": "`admin_token` has a # after",
+                "api_key: sk-ant-abc # the key\n": "`api_key` has a # after",
             }
             for text, message in mistakes.items():
                 path.write_text(text, encoding="utf-8")
                 with self.subTest(text), self.assertRaisesRegex(ValueError, message):
                     Settings.load(path, env={})
+            # In quotes the # is part of the value, and other settings may
+            # have a comment after them.
+            path.write_text(
+                'password: "Summer #2024"\n'
+                "admin_token: 'K7 #pQ9x2LmZ'\n"
+                "timezone: Asia/Shanghai   # where the speaker is\n"
+                "api_key:   # not set here\n",
+                encoding="utf-8",
+            )
+            quoted = Settings.load(path, env={})
+            self.assertEqual(
+                (quoted.password, quoted.admin_token, quoted.timezone, quoted.api_key),
+                ("Summer #2024", "K7 #pQ9x2LmZ", "Asia/Shanghai", ""),
+            )
             # JSON has types of its own, and they are respected.
             path = Path(tmp) / "c.json"
             path.write_text(
                 '{"mi_did": 123456789, "continuous": false, "max_tokens": 100,'
-                ' "session_idle_minutes": 3, "keywords": ["嘿"], "admin_token": "0612"}',
+                ' "session_idle_minutes": 3, "keywords": ["嘿"], "admin_token": "06120612"}',
                 encoding="utf-8",
             )
             typed = Settings.load(path, env={})
             self.assertEqual(
                 (typed.mi_did, typed.continuous, typed.max_tokens, typed.admin_token),
-                ("123456789", False, 100, "0612"),
+                ("123456789", False, 100, "06120612"),
             )
             self.assertEqual(
                 (typed.session_idle_minutes, typed.keywords), (3.0, ["嘿"])
@@ -315,11 +338,24 @@ class SettingsTests(unittest.TestCase):
         problems = {
             "XIAOBRAIN_MAX_TOKENS": ("many", "XIAOBRAIN_MAX_TOKENS: expected a number"),
             "XIAOBRAIN_NATIVE_PATTERNS": ('["a", 1]', "JSON array of strings"),
-            "XIAOBRAIN_KEYWORDS": ("[oops", "not a valid JSON array"),
+            "XIAOBRAIN_KEYWORDS": ('["oops', "not a valid JSON array"),
+            # The deployment examples give the token this way: a word meant as
+            # a switch must not become a token that anyone can guess.
+            "XIAOBRAIN_ADMIN_TOKEN": ("off", "reads as a switch"),
         }
         for name, (value, message) in problems.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
                 load(**{name: value})
+        for word in ("OFF", "false", "no", "0", "on", "yes", "1", "short"):
+            with self.subTest(word), self.assertRaises(ValueError):
+                load(XIAOBRAIN_ADMIN_TOKEN=word)
+        # A pattern may begin with a bracket; only `["` begins a JSON array.
+        lines = "[开关]灯\n^睡觉模式$"
+        self.assertEqual(
+            load(XIAOBRAIN_NATIVE_PATTERNS=lines).native_patterns,
+            ["[开关]灯", "^睡觉模式$"],
+        )
+        self.assertEqual(load(XIAOBRAIN_NATIVE_PATTERNS="[]").native_patterns, [])
 
     def test_mistakes_are_named_at_start(self):
         mistakes = {
@@ -410,6 +446,17 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
                 ["see http://a.b/c?d=1 for more. Done!"],
             ),
             "a real question": (["Really?", " Yes."], ["Really?", " Yes."]),
+            # Not at the colon of its own "https:" either.
+            "link late in a long sentence": (
+                ["You can find the full manual and the warranty terms on the "]
+                + [
+                    "official support site at https://www.mi.com/global/support/ today."
+                ],
+                [
+                    "You can find the full manual and the warranty terms on the "
+                    "official support site at https://www.mi.com/global/support/ today."
+                ],
+            ),
             # The number of a list item stays with its item.
             "numbered list": (
                 ["步骤如下：\n1. 先", "烧水\n2. 再下面\n", "3. 最后调味"],
@@ -467,7 +514,7 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             # Text after a link survives, and so do names with marks in them.
             "官网是https://www.mi.com，上面有说明书。": "官网是，上面有说明书。",
             "C# 和 snake_case 都保留": "C# 和 snake_case 都保留",
-            "# 标题\n> 引用\n1. 第一步\n2. 第二步": "标题，引用，第一步，第二步",
+            "# 标题\n> 引用\n1. 第一步\n2. 第二步": "标题，引用，1，第一步，2，第二步",
             # A list is not a product, and a star next to Chinese is emphasis.
             "* 鸡蛋 2\n* 3 勺糖": "鸡蛋 2，3 勺糖",
             "重点是*这个*词": "重点是这个词",
@@ -478,7 +525,9 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
             "温度是 -5 ~ 3 度": "温度是 -5到3 度",
             "Line one\nLine two": "Line one, Line two",
             # A line break is a pause, unless the line already ends in one.
-            "步骤如下：\n1. 先烧水。\n2. 再下面\n3. 最后调味": "步骤如下：先烧水。再下面，最后调味",
+            "步骤如下：\n1. 先烧水。\n2. 再下面\n3. 最后调味": "步骤如下：1，先烧水。2，再下面，3，最后调味",
+            # A number that opens the answer is the answer, not a list mark.
+            "1969. Apollo 11 landed in July.": "1969, Apollo 11 landed in July.",
             "First point.\nSecond point": "First point. Second point",
             "https://only.a/link": "",
         }
@@ -542,6 +591,18 @@ class DocumentTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(NotADocument, "needs a password"):
                     document_text(locked_pdf("Secret", "hunter2", algorithm))
+
+    def test_text_over_the_limit_is_refused_by_its_size(self):
+        text = "很久很久以前，有一个小村庄。" * 1000
+        self.assertEqual(document_text(text.encode(), max_chars=len(text)), text)
+        for limit in (len(text) - 1, 100):
+            with self.assertRaisesRegex(TooMuchText, "more text than can be kept"):
+                document_text(text.encode(), max_chars=limit)
+        # Megabytes are counted without a list of every character.
+        book = "很久很久以前，有一个小村庄。" * 400_000
+        started = time.perf_counter()
+        self.assertEqual(estimate_tokens(book), len(book))
+        self.assertLess(time.perf_counter() - started, 2.0)
 
     def test_reading_stops_when_a_pdf_holds_too_much(self):
         # A small file can expand into more text than any budget allows.
@@ -946,10 +1007,18 @@ class EngineTests(Base):
             继续播放 上一首 明天下雨吗 外面冷吗 设个闹钟 七点叫我 半小时后提醒我 关一下灯
             打开电视 关闭空调 把音量调小 放个故事 听广播 播放新闻""".split()
         )
+        # A title may hold the words of a question; a polite command ends in
+        # 吗; and only the speaker knows what is playing or whether a light is on.
+        native += """播放哪吒 播放十万个为什么 我想听历史故事 播放你还要我怎样 播放哪吒的故事
+            能把灯关了吗 声音能大一点吗 把灯调暗一点可以吗 灯关了吗 空调开着吗 可以打开灯吗
+            能帮我打开空调吗 麻烦关一下灯 下一集 上一集 换个歌 换个故事 跳过 快进 重播 接着放
+            再大一点 大一点 小一点 响一点 太大声了 音量三十 三十分钟后停止播放 半小时后关机
+            想听周杰伦的歌 随便放首歌 这是什么歌 这是谁唱的 二十分钟后关电视 八点开窗帘""".split()
         native += ["turn off the lights", "play some jazz", "set an alarm for 7"]
         native += ["what's the weather like", "turn the living room light on"]
         native += ["set a timer for ten minutes", "remind me to call mom", "volume up"]
         native += ["turn up the volume", "will it rain tomorrow", "lights off", "next"]
+        native += ["next song", "pause"]
         model = """给我讲个笑话 请问量子计算是什么 为什么会下雨 继续 天气预报是怎么做出来的
             帮我想个周末计划 人为什么要定时吃饭 帮我写一首关于灯的诗 你觉得开灯睡觉好吗
             空调的工作原理是什么 讲讲电视的历史 请问今天是几号 我想听听你的看法""".split()
@@ -960,14 +1029,17 @@ class EngineTests(Base):
             放弃很容易吗 听说你很聪明 关于灯的历史讲一讲 打开心扉的方法是什么
             空调和风扇哪个省电 声音是怎么传播的 提醒一下我们刚才聊到哪了 你会唱歌吗
             讲讲周杰伦 放松的方法有哪些 停止内耗有什么办法""".split()
-        # Follow-ups that are as natural after a joke as after a song, and a
-        # statement that merely has a time and a verb in it.
-        model += (
-            "再来一个 下一个 换一个 再来一遍 我明天三点开会 美联储会调高利率吗".split()
-        )
+        # Follow-ups that are as natural after a joke as after a song, a
+        # statement that merely has a time and a verb in it, and follow-ups in
+        # a conversation about cooking or about the assistant itself.
+        model += """再来一个 下一个 换一个 再来一遍 我明天三点开会 美联储会调高利率吗
+            放多少盐 放几勺糖 放冰箱能保存多久 放葱还是放蒜 听说你会讲故事 听说你会唱歌
+            来聊聊音乐 我想听详细一点的 我想听更多 大声朗读有什么好处 三点开会
+            睡觉前要关空调吗 来点建议 你喜欢什么音乐""".split()
         model += ["what is the capital of France", "how does a timer chip work?"]
         model += ["is the weather forecast science reliable in general", "who are you"]
-        model += ["explain how alarms evolved", "tell me a joke"]
+        model += ["explain how alarms evolved", "tell me a joke", "next question"]
+        model += ["play a word game with me"]
         for text in native:
             with self.subTest(text=text):
                 self.assertEqual(engine.route(text)[0], ROUTE_NATIVE)
@@ -986,6 +1058,49 @@ class EngineTests(Base):
         self.assertEqual(keyword.route("请")[0], ROUTE_IGNORE)
         # A device command stays one even after a polite keyword.
         self.assertEqual(keyword.route("请打开空调")[0], ROUTE_NATIVE)
+
+    async def test_what_the_speaker_played_decides_when_the_wording_does_not(self):
+        # No pattern knows a bare title. When the built-in assistant has
+        # started to play something for it, answering would pause that.
+        engine, speaker, llm, store = self.engine(continuous=False)
+
+        def heard(text, plays):
+            return Utterance(text, now_ms(), "好的", native_action=plays)
+
+        await engine.handle(heard("小猪佩奇第三季", plays=True))
+        await engine.handle(heard("海底小纵队", plays=False))
+        await engine.idle()
+        # A question stays with the model whatever the speaker played.
+        await engine.handle(heard("你喜欢什么音乐", plays=True))
+        await engine.idle()
+        routes = [(u["query"], u["route"]) for u in store.recent_utterances()]
+        self.assertEqual(
+            sorted(routes),
+            sorted(
+                [
+                    ("小猪佩奇第三季", ROUTE_NATIVE),
+                    ("海底小纵队", ROUTE_MODEL),
+                    ("你喜欢什么音乐", ROUTE_MODEL),
+                ]
+            ),
+        )
+        self.assertEqual(len(llm.requests), 2)
+
+    async def test_two_questions_in_one_look_are_both_part_of_the_conversation(self):
+        # After a slow poll two utterances arrive together. The first answer
+        # is cancelled at once, but its question was asked: it goes along with
+        # the second, and into memory.
+        engine, speaker, llm, store = self.engine(continuous=False)
+        await engine.handle(Utterance("记住我明天上午要去看牙医", now_ms()))
+        await engine.handle(Utterance("现在几点了", now_ms()))
+        await engine.idle()
+        self.assertEqual(
+            [turn.text for turn in store.recent_turns() if turn.role == "user"],
+            ["记住我明天上午要去看牙医", "现在几点了"],
+        )
+        _, messages = llm.requests[-1]
+        self.assertIn("看牙医", messages[-1].text)
+        self.assertIn("现在几点了", messages[-1].text)
 
     def test_routing_is_quick_whatever_is_said(self):
         engine, _, _, _ = self.engine()

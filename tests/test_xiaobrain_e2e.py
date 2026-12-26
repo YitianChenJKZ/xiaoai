@@ -339,6 +339,42 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         second = server.requests[1].body
         self.assertTrue(second["messages"][1]["content"].endswith("[interrupted]"))
 
+    async def test_a_damaged_token_secret_does_not_cost_a_good_saved_login(self):
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        secret = export_token(laptop.settings.token_path)
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        token_file = host_data / "mi.token"
+        # Cut short on its way, as a long line pasted at a terminal prompt is.
+        cut = secret[: len(secret) // 2]
+        with self.assertRaisesRegex(SpeakerError, "cut short"):
+            bootstrap_token(token_file, cut)  # nothing to fall back on yet
+        self.assertFalse(token_file.exists())
+        self.assertTrue(bootstrap_token(token_file, secret))
+        saved = token_file.read_text()
+        # Later the secret is stored again, damaged: the login on the disk is
+        # as good as before and stays in use.
+        with self.assertLogs("xiaobrain.speaker", "WARNING") as logged:
+            self.assertFalse(bootstrap_token(token_file, cut))
+        self.assertIn("stays in use", logged.output[0])
+        self.assertEqual(token_file.read_text(), saved)
+        with patch.dict(os.environ, {"XIAOBRAIN_MI_TOKEN": cut}):
+            with self.assertLogs("xiaobrain.speaker", "WARNING"):
+                host = Household(
+                    self,
+                    self.cloud,
+                    server,
+                    "claude",
+                    host_data,
+                    account="",
+                    password="",
+                )
+                await host.start()
+            await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+
     async def test_cloud_host_starts_from_an_exported_token(self):
         # On a personal computer: log in once and export the token.
         server = await self.model_server(FakeAnthropic)
@@ -531,6 +567,115 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
             json.loads(host_token.read_text())["micoapi"], after["micoapi"]
         )
 
+    async def blocked_host(self):
+        """A host that cannot renew its login and waits for a person, and the
+        home computer whose login still works."""
+        self.cloud.distrusted_networks.add("datacentre")
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        (host_data / "mi.token").write_text((self.data / "mi.token").read_text())
+        host = Household(
+            self,
+            self.cloud,
+            server,
+            "claude",
+            host_data,
+            network="datacentre",
+            account="",
+            password="",
+        )
+        await host.start()
+        self.cloud.expire_service_tokens()
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        return laptop, host, host_data / "mi.token"
+
+    async def log_in_at_home(self, laptop) -> dict:
+        fresh = XiaomiSpeaker(laptop.settings, session=self.cloud.session())
+        await fresh.connect()
+        self.assertTrue(await fresh.login())
+        return json.loads((self.data / "mi.token").read_text())
+
+    async def test_a_copied_token_survives_a_request_made_before_it_was_noticed(self):
+        # The owner copies the new file and at once presses "Say it on the
+        # speaker". That request must use the copied token, not go out with
+        # the old one, fail, and cut the new token out of the copied file.
+        laptop, host, host_token = await self.blocked_host()
+        fresh = await self.log_in_at_home(laptop)
+        refused = [kind for kind, _ in self.cloud.events].count("login-failed")
+        host_token.write_text((self.data / "mi.token").read_text())
+        await host.speaker.say("测试一下")  # before the listener's next look
+        self.assertEqual(self.cloud.spoken[-1], "测试一下")
+        self.assertEqual(json.loads(host_token.read_text()), fresh)
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertEqual(host.speaker.describe()["last_error"], "")
+        self.assertEqual(
+            [kind for kind, _ in self.cloud.events].count("login-failed"), refused
+        )
+
+    async def test_a_token_copied_to_a_working_host_is_not_overwritten_later(self):
+        # The password was changed; the owner logged in again at home and
+        # copied the file while the host was still working on its old tokens.
+        # When those run out, the host must renew with the new login, not try
+        # the old one, fail, and write it back over the new file.
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text((self.data / "mi.token").read_text())
+        host = Household(
+            self, self.cloud, server, "claude", host_data, account="", password=""
+        )
+        await host.start()
+        await host.say_to_speaker("给我讲个笑话")
+        old = json.loads(host_token.read_text())
+        self.cloud.expire_pass_tokens()  # what a changed password does
+        new = await self.log_in_at_home(laptop)
+        self.assertNotEqual(new["passToken"], old["passToken"])
+        host_token.write_text((self.data / "mi.token").read_text())
+        await host.say_to_speaker("再讲个笑话")  # still fine, nothing to renew
+        self.cloud.expire_service_tokens()
+        said = len(self.cloud.spoken)
+        await host.say_to_speaker("最后讲个笑话")
+        self.assertEqual(len(self.cloud.spoken), said + 1)
+        saved = json.loads(host_token.read_text())
+        self.assertEqual(saved["passToken"], new["passToken"])
+        self.assertEqual(host.speaker.describe()["last_error"], "")
+        self.assertNotIn("login-failed", [kind for kind, _ in self.cloud.events])
+
+    async def test_a_missing_or_half_copied_token_file_changes_nothing(self):
+        laptop, host, host_token = await self.blocked_host()
+        account = host.speaker.account
+        held = dict(account.token)
+        devices = list(self.cloud.login_device_ids)
+        for content in (None, "", '{"deviceId": "half', '{"micoapi": ["a", "b"]}'):
+            with self.subTest(content=content):
+                if content is None:
+                    host_token.unlink()
+                else:
+                    host_token.write_text(content)
+                self.assertFalse(await account.login("micoapi"))
+                self.assertTrue(account.needs_person)
+                self.assertEqual(account.token, held)
+        # Nothing was sent to Xiaomi, and nobody logged in as a new device.
+        self.assertEqual(self.cloud.login_device_ids, devices)
+        # The real file, when it comes, is still taken up.
+        await self.log_in_at_home(laptop)
+        host_token.write_text((self.data / "mi.token").read_text())
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+
     async def test_after_a_long_gap_old_questions_are_not_answered(self):
         server = await self.model_server(FakeAnthropic)
         home = Household(self, self.cloud, server, "claude", self.data)
@@ -614,26 +759,23 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         # off by then, so saying nothing would leave the person in silence
         # while the status counts one more answered question.
         server = await self.model_server(FakeAnthropic)
-        replies = iter(
-            [
-                "https://www.mi.com/service/faq",
-                "> ",
-                "官网上有，网址是 https://www.mi.com 。",
-            ]
-        )
+        unspeakable = ["https://www.mi.com/service/faq", "> ", "……", "😊", "？"]
+        replies = iter([*unspeakable, "官网上有，网址是 https://www.mi.com 。"])
         server.reply = lambda body, headers: next(replies)
         self.cloud.native_seconds = 30.0
         home = Household(
             self, self.cloud, server, "claude", self.data, continuous=False
         )
         await home.start()
-        for question in ("小米客服的网址是什么", "再说一遍"):
-            await home.say_to_speaker(question)
+        for number, _ in enumerate(unspeakable):
+            await home.say_to_speaker(f"小米客服的网址是什么{number}")
             self.assertEqual(
                 self.cloud.spoken[-1], "抱歉，我现在联系不上Claude，请稍后再试。"
             )
+        self.assertEqual(len(self.cloud.spoken), len(unspeakable))
         self.assertEqual(home.engine.answered, 0)
-        self.assertIn("no text", home.engine.last_error)
+        # The status says what came back, since nothing of it was heard.
+        self.assertIn("nothing in it a voice can say: '？'", home.engine.last_error)
         # A link among words is left out and the words are spoken.
         await home.say_to_speaker("到底在哪里")
         self.assertEqual(self.cloud.spoken[-1], "官网上有，网址是 。")
@@ -641,10 +783,36 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         turns = home.store.recent_turns()
         self.assertEqual(
             [turn.meta.get("unanswered") for turn in turns],
-            ["failed", "failed", None, None],
+            ["failed"] * len(unspeakable) + [None, None],
         )
         # The log keeps the link, which the admin page can show.
         self.assertIn("https://www.mi.com", turns[-1].text)
+
+    async def test_what_the_built_in_assistant_plays_is_left_alone(self):
+        # "小猪佩奇" matches no pattern, but the history shows that the
+        # built-in assistant started to play something for it. Pausing that
+        # and answering "I cannot play videos" would be the wrong thing.
+        server = await self.model_server(FakeAnthropic)
+        self.cloud.native_seconds = 30.0
+        home = Household(self, self.cloud, server, "claude", self.data)
+        await home.start()
+        events = len(self.cloud.events)
+        before = len(home.store.recent_utterances(100))
+        self.cloud.hear("小猪佩奇第三季", "好的，为你播放小猪佩奇", plays=True)
+        await home.until(
+            lambda: len(home.store.recent_utterances(100)) > before, "hearing it"
+        )
+        await home.engine.idle()
+        await asyncio.sleep(0.2)
+        self.assertEqual(home.store.recent_utterances(1)[0]["route"], "native")
+        kinds = [kind for kind, _ in self.cloud.events[events:]]
+        self.assertNotIn("pause", kinds)
+        self.assertNotIn("tts", kinds)
+        self.assertTrue(self.cloud.is_playing)
+        self.assertEqual(server.requests, [])
+        # A question is the model's, whatever the speaker made of it.
+        await home.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
 
     async def test_a_server_that_is_not_the_api_is_explained(self):
         async def portal(request):
@@ -731,7 +899,7 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
             data_dir=tmp.name,
             poll_interval=0.02,
             admin_port=port,
-            admin_token="s3cret",
+            admin_token="s3cret-token",
         )
 
         def speaker(settings):
@@ -748,7 +916,7 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(task.cancel)
 
         base = f"http://127.0.0.1:{port}"
-        auth = {"Authorization": "Bearer s3cret"}
+        auth = {"Authorization": "Bearer s3cret-token"}
 
         async def eventually(check, what):
             for _ in range(500):
@@ -1365,6 +1533,28 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.server.requests), 4)
         distill = await self.run_cli("memory", "distill")
         self.assertIn("Distilled 1 conversation(s).", distill.stdout)
+
+    async def test_settings_shows_everything_but_secrets(self):
+        shown = await self.run_cli(
+            "settings",
+            XIAOBRAIN_API_BASE="https://family:hunter2@gateway.example/v1",
+            XIAOBRAIN_ADMIN_TOKEN="a-long-admin-token",
+            XIAOBRAIN_PERSONA="家里有一只猫。",
+            MI_PASS="xiaomi-password",
+        )
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        lines = dict(line.split(": ", 1) for line in shown.stdout.splitlines())
+        self.assertEqual(lines["api_base"], "https://family:***@gateway.example/v1")
+        self.assertEqual(
+            (lines["api_key"], lines["admin_token"], lines["password"]),
+            ("(set)", "(set)", "(set)"),
+        )
+        self.assertEqual(
+            (lines["persona"], lines["model"]), ("家里有一只猫。", "claude-opus-5-6")
+        )
+        self.assertIn("built-in patterns", lines["native_patterns"])
+        for secret in ("hunter2", "a-long-admin-token", "xiaomi-password", "test-key"):
+            self.assertNotIn(secret, shown.stdout + shown.stderr)
 
     async def test_an_older_python_is_told_so(self):
         # Before any import that only a newer Python understands.

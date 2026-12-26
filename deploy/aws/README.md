@@ -64,7 +64,7 @@ a prompt (after 1,024 characters on macOS):
 aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/XIAOBRAIN_MI_TOKEN --value "$(base64 < xiaobrain-data/mi.token | tr -d '\n')"
 ```
 
-A password of your choice for the admin page:
+A password of your choice for the admin page, at least 8 characters long:
 
 ```shell
 read -rs VALUE && aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name /xiaobrain/XIAOBRAIN_ADMIN_TOKEN --value "$VALUE"

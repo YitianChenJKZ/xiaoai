@@ -26,7 +26,7 @@ from aiohttp.typedefs import Handler, Middleware
 from xiaobrain.admin_page import PAGE
 from xiaobrain.brain import Brain
 from xiaobrain.config import Settings
-from xiaobrain.documents import NOT_TEXT, NotADocument, document_text
+from xiaobrain.documents import NOT_TEXT, NotADocument, TooMuchText, document_text
 from xiaobrain.llm.base import LLMError
 from xiaobrain.speaker.base import Speaker
 from xiaobrain.store import Document, DocumentTooLarge, Store, Turn
@@ -319,6 +319,8 @@ def _as_text(upload: str | bytes | bytearray, max_chars: int) -> str:
     data = upload.encode() if isinstance(upload, str) else bytes(upload)
     try:
         return document_text(data, max_chars)
+    except TooMuchText as error:
+        raise ApiError(413, str(error)) from error
     except NotADocument as error:
         raise ApiError(415, str(error)) from error
 

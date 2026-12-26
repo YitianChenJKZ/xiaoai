@@ -194,8 +194,9 @@ Resources:
           aws ecr get-login-password --region "$REGION" |
             docker login --username AWS --password-stdin "${!IMAGE%%/*}"
           docker pull "$IMAGE"
-          # A mistake in a setting stops here, with its message in the journal.
-          docker run --rm "${!settings[@]}" "$IMAGE" settings >/dev/null
+          # A mistake in a setting, a missing model key or a login secret that
+          # was cut short stops here, with its message in the journal.
+          docker run --rm "${!settings[@]}" "$IMAGE" settings --check >/dev/null
           docker rm -f xiaobrain 2>/dev/null || true
           # The admin page listens on the instance's loopback only. Docker
           # starts the container again when it fails, and after a crash of the

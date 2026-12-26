@@ -8,12 +8,15 @@ import dataclasses
 import getpass
 import json
 import logging
+import os
 import signal
 import sys
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from yarl import URL
 
 from xiaobrain.brain import Brain
 from xiaobrain.config import DEFAULT_NATIVE_PATTERNS, SECRET_SETTINGS, Settings
@@ -82,8 +85,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     history = commands.add_parser("log", help="recent conversation")
     history.add_argument("-n", type=int, default=20)
-    commands.add_parser(
+    shown = commands.add_parser(
         "settings", help="show the settings in effect (secrets are not shown)"
+    )
+    shown.add_argument(
+        "--check",
+        action="store_true",
+        help="also check what `run` needs before it starts: a model key and, "
+        "when XIAOBRAIN_MI_TOKEN is set, that it is a complete login",
     )
     return parser
 
@@ -98,16 +107,25 @@ def load_settings(options: argparse.Namespace) -> Settings:
     return Settings.load(options.config, overrides)
 
 
-def cmd_settings(settings: Settings) -> None:
+def cmd_settings(settings: Settings, check: bool = False) -> None:
     """Print what the file, the environment and the command line add up to.
 
     It also serves as a check before a restart: a mistake in a setting ends
     this command with the same one-line message, and nothing has been touched.
+    ``check`` goes as far as `run` does before it contacts anyone.
     """
+    if check:
+        from xiaobrain.speaker.xiaomi import TOKEN_ENV, decode_token
+
+        get_llm(settings)  # raises without a key for this provider
+        if secret := os.environ.get(TOKEN_ENV, "").strip():
+            decode_token(secret)
     for field in dataclasses.fields(settings):
         value = getattr(settings, field.name)
         if field.name in SECRET_SETTINGS:
             shown = "(set)" if value else "(not set)"
+        elif field.name == "api_base":
+            shown = _without_password(value)
         elif field.name == "native_patterns" and value == list(DEFAULT_NATIVE_PATTERNS):
             shown = f"(the {len(value)} built-in patterns)"
         elif isinstance(value, str):
@@ -115,6 +133,15 @@ def cmd_settings(settings: Settings) -> None:
         else:
             shown = json.dumps(value, ensure_ascii=False)
         print(f"{field.name}: {shown}")
+
+
+def _without_password(address: str) -> str:
+    """A gateway address may carry a user name and a password."""
+    try:
+        url = URL(address)
+        return str(url.with_password("***")) if url.password else address
+    except ValueError:
+        return address
 
 
 def open_store(settings: Settings) -> Store:
@@ -442,13 +469,18 @@ def main(argv: list[str] | None = None) -> None:
         # The client logs a traceback for every failed login; xiaobrain reports
         # those failures itself, with what to do about them.
         logging.getLogger("miservice").setLevel(logging.CRITICAL)
-        # One line per HTTP request is too much for a service that polls.
+    if (
+        not settings.verbose
+        or _without_password(settings.api_base) != settings.api_base
+    ):
+        # One line per HTTP request is too much for a service that polls, and
+        # each line carries the address, which here includes a password.
         for noisy in ("httpx", "httpx2", "httpcore", "httpcore2"):
             logging.getLogger(noisy).setLevel(logging.WARNING)
     command = options.command
     try:
         if command == "settings":
-            cmd_settings(settings)
+            cmd_settings(settings, options.check)
         elif command == "run":
             _run(cmd_run(settings))
         elif command == "login":

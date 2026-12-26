@@ -26,13 +26,22 @@ TEMPLATE = ROOT / "deploy" / "aws" / "template.yaml"
 IMAGE = "123456789012.dkr.ecr.eu-west-2.amazonaws.com/xiaobrain:latest"
 
 STAND_INS = {
+    # Answers only a call made the way the real service needs it: the region,
+    # the path of the parameters, decryption, and JSON so that values with
+    # line breaks survive.
     "aws": """
         echo "aws $1 $2" >> "$LOG"
+        want() { case " $ARGS " in *" $1 "*) ;; *) echo "aws: missing $1" >&2; exit 2;; esac; }
+        ARGS="$*"
+        want "--region eu-west-2"
         case "$1 $2" in
           "ssm get-parameters-by-path")
+            want "--path /xiaobrain"; want "--with-decryption"; want "--output json"
             if [ -e "$CTL/ssm-down" ]; then echo "ThrottlingException" >&2; exit 254; fi
-            cat "$CTL/parameters.json";;
+            cat "$CTL/parameters.json"
+            if [ -e "$CTL/ssm-cut-off" ]; then exit 255; fi;;
           "ecr get-login-password") echo "ecr-password";;
+          *) echo "aws: unexpected call" >&2; exit 2;;
         esac
     """,
     "docker": """
@@ -42,8 +51,9 @@ STAND_INS = {
           start) [ -e "$CTL/container" ] || exit 1; echo "old container started" >> "$LOG";;
           rm) rm -f "$CTL/container";;
           run)
-            if [ "$2" = "--rm" ]; then  # the settings check, for real
-              cd "$ROOT" && exec "$PY" -m xiaobrain settings
+            if [ "$2" = "--rm" ]; then  # the check before the swap, for real
+              shift $(( $# - 2 ))
+              cd "$ROOT" && exec "$PY" -m xiaobrain "$@"
             fi
             names=()
             while [ $# -gt 0 ]; do
@@ -63,7 +73,11 @@ with open(os.environ["CTL"] + "/container-env.json", "w") as out:
         if [ "$1" = "-s" ]; then echo "1c0ffee0-data-disk"; fi
     """,
     "mkfs": 'echo "mkfs $*" >> "$LOG"; touch "$CTL/formatted"',
-    "mount": 'echo "mount" >> "$LOG"; touch "$CTL/mounted"',
+    "mount": """
+        echo "mount" >> "$LOG"
+        if [ -e "$CTL/mount-fails" ]; then echo "mount: wrong fs type" >&2; exit 32; fi
+        touch "$CTL/mounted"
+    """,
     "sleep": "exit 0",
 }
 
@@ -154,9 +168,11 @@ class StartScript(unittest.TestCase):
         """Run the script once: exit code, what it called, what it printed."""
         log = self.dir / "log"
         log.write_text("")
+        (self.dir / "tmp").mkdir(exist_ok=True)
         environment = {
             "PATH": f"{self.dir / 'bin'}:/usr/bin:/bin",
             "HOME": str(self.dir),
+            "TMPDIR": str(self.dir / "tmp"),
             "CTL": str(self.ctl),
             "LOG": str(log),
             "PY": sys.executable,
@@ -169,6 +185,8 @@ class StartScript(unittest.TestCase):
             text=True,
             timeout=120,
         )
+        # The settings pass through a file for a moment; it never stays.
+        self.assertEqual(list((self.dir / "tmp").iterdir()), [])
         return done.returncode, log.read_text().splitlines(), done.stderr
 
     def container(self) -> dict[str, str]:
@@ -184,8 +202,19 @@ class StartScript(unittest.TestCase):
         unit = here_document(
             rendered, "cat > /etc/systemd/system/xiaobrain.service <<'UNIT'", "UNIT"
         )
-        self.assertIn("ExecStart=/usr/local/bin/xiaobrain-start", unit)
-        self.assertIn("Restart=on-failure", unit)
+        for line in (
+            "After=docker.service network-online.target",
+            "Requires=docker.service",
+            "Type=oneshot",
+            "RemainAfterExit=yes",
+            "ExecStart=/usr/local/bin/xiaobrain-start",
+            "ExecStop=/usr/bin/docker stop xiaobrain",
+            "Restart=on-failure",
+            "RestartSec=60",
+        ):
+            self.assertIn(line, unit.splitlines())
+        # Failures stop the script, also in the middle of a pipeline.
+        self.assertIn("set -euo pipefail", self.script.read_text().splitlines())
         # The admin page stays on the instance's loopback.
         self.assertIn("-p 127.0.0.1:8080:8080", self.script.read_text())
         # Docker starts a container again by itself after a crash, so it is
@@ -208,9 +237,10 @@ class StartScript(unittest.TestCase):
         self.assertEqual(calls[:2], [f"mkfs -t xfs {self.ctl}/disk", "mount"])
         settings = "-e ANTHROPIC_API_KEY -e XIAOBRAIN_TIMEZONE"
         self.assertEqual(
-            calls[-3:],
+            calls[-4:],
             [
-                f"docker run --rm {settings} {IMAGE} settings",
+                f"docker pull {IMAGE}",
+                f"docker run --rm {settings} {IMAGE} settings --check",
                 "docker rm -f xiaobrain",
                 f"docker run -d --name xiaobrain --restart on-failure {settings} "
                 f"-p 127.0.0.1:8080:8080 -v {self.ctl}/data:/data {IMAGE}",
@@ -268,6 +298,50 @@ class StartScript(unittest.TestCase):
         )
         self.assertNotIn("docker rm -f xiaobrain", calls)
         self.assertEqual(self.container()["XIAOBRAIN_TIMEZONE"], "Asia/Shanghai")
+
+    def test_what_would_not_start_does_not_replace_what_runs(self):
+        # Things the settings themselves do not show: the model key stored
+        # under a wrong name, and a login secret cut short on its way.
+        self.assertEqual(self.start()[0], 0)
+        cases = {
+            "Claude needs an API key": {"ANTHROPIC_APIKEY": "sk-ant-test-key"},
+            "XIAOBRAIN_MI_TOKEN is not valid": {
+                "ANTHROPIC_API_KEY": "sk-ant-test-key",
+                "XIAOBRAIN_MI_TOKEN": "eyJkZXZpY2VJZCI6ICJhYmMiLCAidXNlcklkIjog",
+            },
+            "OpenAI needs an API key": {
+                "ANTHROPIC_API_KEY": "sk-ant-test-key",
+                "XIAOBRAIN_PROVIDER": "openai",
+            },
+        }
+        for message, values in cases.items():
+            with self.subTest(message):
+                self.parameters(**values)
+                code, calls, errors = self.start()
+                self.assertEqual(code, 1)
+                self.assertIn(message, errors)
+                self.assertEqual(
+                    calls[-2:], ["docker start xiaobrain", "old container started"]
+                )
+                self.assertNotIn("docker rm -f xiaobrain", calls)
+
+    def test_an_answer_cut_off_on_its_way_is_not_taken_for_all_the_settings(self):
+        self.assertEqual(self.start()[0], 0)
+        (self.ctl / "ssm-cut-off").touch()  # the list arrives, the command fails
+        code, calls, _ = self.start()
+        self.assertEqual(code, 255)  # the exit code of the command that failed
+        self.assertEqual(
+            calls[-2:], ["docker start xiaobrain", "old container started"]
+        )
+        self.assertNotIn("docker rm -f xiaobrain", calls)
+
+    def test_a_disk_that_does_not_mount_starts_nothing(self):
+        # Not even the old container: it would run on the bare directory.
+        self.assertEqual(self.start()[0], 0)
+        (self.ctl / "mounted").unlink()
+        (self.ctl / "mount-fails").touch()
+        code, calls, errors = self.start()
+        self.assertEqual((code, calls), (32, ["mount"]))
 
     def test_parameter_store_out_of_reach_keeps_the_old_container(self):
         self.assertEqual(self.start()[0], 0)

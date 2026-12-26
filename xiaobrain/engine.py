@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any
 
 from xiaobrain.brain import Brain, PendingReply
-from xiaobrain.config import Settings
+from xiaobrain.config import ASKING, Settings
 from xiaobrain.llm.base import LLMError, LLMRefused
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import Store
@@ -70,6 +70,7 @@ class Engine:
         self.brain = brain
         self.speaker = speaker
         self._native = [re.compile(p, re.IGNORECASE) for p in settings.native_patterns]
+        self._asking = re.compile(ASKING)
         self._answer: asyncio.Task[None] | None = None
         #: Held while an utterance is being dealt with, so `idle` sees the answer
         #: it started and not the one it replaced.
@@ -162,6 +163,16 @@ class Engine:
     async def handle(self, utterance: Utterance) -> None:
         async with self._handling:
             route, query = self.route(utterance.text)
+            if (
+                route == ROUTE_MODEL
+                and utterance.native_action
+                and not self._asking.search(query)
+            ):
+                # No pattern knew the wording, but the built-in assistant has
+                # started to play something for it ("小猪佩奇", "下一个故事"):
+                # answering would pause that and say it cannot be done. A
+                # question stays with the model whatever the speaker played.
+                route = ROUTE_NATIVE
             self.store.log_utterance(
                 utterance.ts_ms,
                 utterance.text,
@@ -177,6 +188,11 @@ class Engine:
             self._answer = None
             if route == ROUTE_MODEL:
                 self._answer = asyncio.create_task(self._respond(query))
+                # Let it log the question before anything can cancel it: two
+                # utterances that arrive in one poll are handled back to back,
+                # and the first would otherwise never be part of the
+                # conversation.
+                await asyncio.sleep(0)
 
     async def idle(self) -> None:
         """Wait until the answer in progress, if any, has been spoken."""
@@ -218,15 +234,17 @@ class Engine:
         spoken: list[str] = []
         completed = False
         failed = ""
+        #: Set when xiaobrain is about to speak: the silencing has to end.
+        ours = asyncio.Event()
         try:
             pending = self.brain.begin(query)
             producer = asyncio.create_task(self._produce(pending, outbox))
             if self.settings.mute_native:
-                mute = asyncio.create_task(self._mute_native())
+                mute = asyncio.create_task(self._mute_native(ours))
             while (text := await self._next(outbox, first=not spoken)) is not None:
                 if mute:
                     # From here on the voice is ours: stop silencing the speaker.
-                    await self._stop(mute)
+                    await self._quiet(mute, ours)
                     mute = None
                 spoken.append(text)
                 try:
@@ -241,19 +259,24 @@ class Engine:
             if not spoken:
                 # The stream ended without a word, for instance when thinking
                 # used up the whole output budget. Silence is not an answer.
+                written = "".join(pending.produced).strip()
+                if written:
+                    raise LLMError(
+                        f"the reply had nothing in it a voice can say: {written[:80]!r}"
+                    )
                 raise LLMError("the model returned no text")
             completed = True
             self.answered += 1
         except LLMRefused as error:
             failed = "refused"
             log.warning("%s", error)
-            await self._stop(mute)
+            await self._quiet(mute, ours)
             await self._apologise(query, refused=True)
         except LLMError as error:
             failed = "failed"
             self.last_error = str(error)
             log.error("No answer from the model: %s", error)
-            await self._stop(mute)
+            await self._quiet(mute, ours)
             await self._apologise(query, refused=False)
         except asyncio.CancelledError:
             raise
@@ -326,15 +349,37 @@ class Engine:
         else:
             outbox.finish()
 
-    async def _mute_native(self) -> None:
-        """Keep the built-in assistant quiet until the model's first words are ready."""
+    async def _mute_native(self, ours: asyncio.Event) -> None:
+        """Keep the built-in assistant quiet until the model's first words are ready.
+
+        At least one attempt is always made, however fast the model is.
+        """
         deadline = time.monotonic() + MUTE_SECONDS
-        while time.monotonic() < deadline:
+        while True:
             try:
                 await self.speaker.interrupt()
             except Exception as error:
                 log.debug("Could not silence the speaker: %s", error)
-            await asyncio.sleep(0.5)
+            if ours.is_set() or time.monotonic() >= deadline:
+                return
+            with suppress(TimeoutError):
+                await asyncio.wait_for(ours.wait(), 0.5)
+
+    async def _quiet(
+        self, mute: asyncio.Task[None] | None, ours: asyncio.Event
+    ) -> None:
+        """End the silencing before xiaobrain speaks.
+
+        An attempt that is under way is left to finish, for a moment: cut off
+        half-way it would not have paused the built-in answer, and left running
+        it would pause our own voice.
+        """
+        ours.set()
+        if mute is None:
+            return
+        with suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(mute), 2.0)
+        await self._stop(mute)
 
     async def _apologise(self, query: str, refused: bool) -> None:
         name = self.settings.assistant_name

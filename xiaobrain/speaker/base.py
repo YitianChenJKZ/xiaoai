@@ -15,6 +15,9 @@ class Utterance:
     ts_ms: int
     #: What the speaker's built-in assistant answered, when known.
     native_answer: str = ""
+    #: The built-in assistant did more than answer in words: it started to
+    #: play something. Then the utterance was a request to it.
+    native_action: bool = False
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
 

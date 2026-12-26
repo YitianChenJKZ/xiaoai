@@ -147,20 +147,28 @@ class FakeSpeaker:
         return 1 if self.is_playing else 2 if self.paused else 0
 
     def hear(
-        self, query: str, answer: str = NATIVE_ANSWER, ts_ms: int | None = None
+        self,
+        query: str,
+        answer: str = NATIVE_ANSWER,
+        ts_ms: int | None = None,
+        plays: bool = False,
     ) -> dict[str, Any]:
         """Someone said ``query`` to this speaker, and its own assistant answers.
 
         Adds the conversation record (returned) and leaves the speaker playing
         ``answer`` for ``cloud.native_seconds``; with an empty ``answer`` it stays
         silent. Without ``ts_ms`` the record is stamped now, and always later
-        than the newest record so far.
+        than the newest record so far. With ``plays`` the assistant also starts
+        to play something, which the record shows as a second, audio answer.
         """
         if ts_ms is None:
             newest = self.records[-1]["time"] if self.records else 0
             ts_ms = max(int(time.time() * 1000), newest + 1)
         tts = {"type": "TTS", "tts": {"bitSet": [0, 1], "text": answer}}
         answers = [{"bitSet": [0, 1, 1, 1], **tts}] if answer else []
+        if plays:
+            audio = {"type": "AUDIO", "audio": {"audioInfoList": [{"title": query}]}}
+            answers.append({"bitSet": [0, 1, 1, 1], **audio})
         record = {"bitSet": [0, 1, 1, 1, 1], "answers": answers, "time": ts_ms}
         record |= {"query": query, "requestId": secrets.token_hex(16)}
         self.records.append(record)
@@ -318,10 +326,14 @@ class FakeMiCloud:
         return speaker
 
     def hear(
-        self, query: str, answer: str = NATIVE_ANSWER, ts_ms: int | None = None
+        self,
+        query: str,
+        answer: str = NATIVE_ANSWER,
+        ts_ms: int | None = None,
+        plays: bool = False,
     ) -> dict[str, Any]:
         """Someone said ``query`` to the first speaker; see ``FakeSpeaker.hear``."""
-        return self.speakers[0].hear(query, answer, ts_ms)
+        return self.speakers[0].hear(query, answer, ts_ms, plays)
 
     def speak_seconds(self, text: str) -> float:
         """How long a speaker takes to say ``text``."""

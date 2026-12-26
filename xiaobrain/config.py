@@ -32,33 +32,46 @@ _WHEN = "今天|明天|后天|大后天|现在|今晚|明早|这周|本周|下�
 _MEDIA = (
     "的歌|的音乐|的专辑|歌曲|音乐|歌|相声|评书|广播|电台|儿歌|白噪音|故事|戏曲|新闻"
 )
-# A command does not ask about something. "关灯" is one, "关灯玩手机伤眼睛吗" is a
-# question for the model, so the command patterns give way when these appear.
-_ASKING = "吗|呢|什么|怎么|怎样|如何|为何|好处|坏处|原理|历史|区别|意思|哪|谁"
-_COMMAND = rf"^(?!.*(?:{_ASKING}))"
+#: Words of a question about something, as opposed to a command to it:
+#: "空调的工作原理是什么" is for the model, "打开空调" is not. A bare 吗 is not
+#: among them, because a polite command ends in one ("能把灯关了吗").
+ASKING = (
+    "为什么|为何|怎么|怎样|如何|什么|原理|历史|区别|意思|好处|坏处|哪个|哪种|哪里|谁|"
+    "多少|多久|几个|几勺|几次|还是|有没有|是不是|会不会"
+)
+_COMMAND = rf"^(?!.*(?:{ASKING}))"
+_POLITE = "(请|帮我|麻烦|给我|能|可以|能不能|可不可以)?(帮我|你)?"
 DEFAULT_NATIVE_PATTERNS = (
     # Devices: a control verb with something to control.
-    rf"{_COMMAND}(请|帮我|麻烦|给我)?(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
-    rf"{_COMMAND}.*把.{{1,10}}(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗)",
-    rf"{_COMMAND}(请|帮我|麻烦)?(开|关)(一下|下|个)?.{{0,6}}({_APPLIANCE})$",
-    rf"{_COMMAND}.*({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|调到|调高|调低|调成|度$)",
-    rf"{_COMMAND}.*(调高|调低|调亮|调暗|调大|调小|亮一点|暗一点)",
+    rf"{_COMMAND}{_POLITE}(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
+    rf"{_COMMAND}.*把.{{1,10}}(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗|调大|调小)",
+    rf"{_COMMAND}{_POLITE}(开|关)(一下|下|个)?.{{0,6}}({_APPLIANCE})(吧|好吗|可以吗|行吗)?$",
+    rf"{_COMMAND}.*({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|开着|关着|调到|调高|调低|调成|调亮|调暗|度$)",
+    rf"{_COMMAND}.*(调高|调低|调大|调小|调亮|调暗).{{0,4}}(音量|声音|亮度|温度|风速|一点|点)",
+    r"^(再)?(亮|暗)(一)?点(儿)?(吧)?$",
     rf"{_COMMAND}.*(分钟|小时|点|点钟|点半)(之)?后?.{{0,3}}(开|关|打开|关闭|关掉).{{0,6}}({_APPLIANCE})",
+    r"(分钟|小时)(之)?后(关机|关闭|停止播放|停止|暂停)",
     # Volume.
-    rf"{_COMMAND}.*(音量|声音).{{0,4}}(大|小|高|低|调|百分)",
-    r"^(大声|小声|大点声|小点声|声音大|声音小|静音|取消静音)",
-    # Music and other media: asking for something to be played.
-    rf"{_COMMAND}(请|帮我|给我)?(播放|放|听|来|唱)(一?(首|点|个|下|些|段|遍))?.{{0,12}}({_MEDIA})$",
-    rf"{_COMMAND}(请|帮我|给我)?(播放|放一?(首|点|个|下|些|段)|来一?(首|点|个|段)|唱一?(首|个))",
+    rf"{_COMMAND}.*(音量|声音).{{0,4}}(大|小|高|低|调|加|减|百分|[\d一二三四五六七八九十])",
+    rf"{_COMMAND}(大声|小声|大点声|小点声|声音大|声音小|静音|取消静音)",
+    r"^(再)?(大|小|响|轻)(一)?点(儿)?(声)?(吧)?$",
+    r"太(大声|小声|吵)了",
+    # Asking for something to be played. A title may contain anything, also
+    # the words of a question ("播放十万个为什么"), so nothing gives way here.
+    r"^(请|帮我|给我|麻烦)?(播放|放一?(首|点|个|些|段)|来一?(首|段|曲)|唱一?(首|个))",
+    r"^(我)?(想|要)听(?!听|你|他|她|大家|一下|说|到|见|懂|不|详细|更多|完整|实话|真话)",
+    r"^随便(放|来|听|播)",
+    rf"{_COMMAND}(请|帮我|给我)?(放|听(?!说)|来(?!聊|说|讲|谈)|唱)(一?(首|点|个|下|些|段|遍))?.{{0,12}}({_MEDIA})$",
     rf"{_COMMAND}(请|帮我|给我)?放(?!假|下|弃|心|松|学|手|大|过|开|在|到|进|出|慢|任).{{1,8}}$",
-    rf"{_COMMAND}(我想听|我要听)(?!听|你|他|她|大家|一下|说|到|见|懂|不).{{1,12}}$",
-    # Controlling what is playing.
+    # Controlling what is playing, and asking what it is.
     r"^(请)?(暂停|停止|停|别说了|别放了|别唱了|闭嘴|安静)(播放)?(音乐|歌曲|歌)?(吧|了|一下)?$",
-    r"^继续(播放|放|听|唱)(音乐|歌曲|歌)?(吧|了|一下)?$",
-    # With 首 and 曲 only: 下一个, 再来一个 and 换一个 are just as natural after
-    # a joke the model told, and there they must reach the model.
-    r"^(下|上)一(首|曲)(歌|歌曲|音乐)?(吧)?$",
-    r"^(换(一)?(首|曲)(歌|歌曲)?|换歌|切歌|再来一(首|曲)|单曲循环|循环播放|随机播放|顺序播放)(吧)?$",
+    r"^(继续|接着|恢复)(播放|放|听|唱|播)(音乐|歌曲|歌)?(吧|了|一下)?$",
+    r"^(重播|重新播放|从头播放|跳过|快进|快退)(吧|一下)?$",
+    # With 首, 曲 and 集 only: 下一个, 再来一个 and 换一个 are just as natural
+    # after a joke the model told, and there they must reach the model.
+    r"^(下|上)一(首|曲|集|章)(歌|歌曲|音乐)?(吧)?$",
+    r"^(换(一)?(首|曲)(歌|歌曲)?|换(一)?个(歌|故事|台|电台|频道)|换首别的|换歌|切歌|再来一(首|曲)|单曲循环|循环播放|随机播放|顺序播放)(吧)?$",
+    r"^(这|现在放的|现在播放的)(首|个)?(歌|曲子|音乐)?(是|叫)(什么|谁)(歌|名字|唱的|的歌)?$",
     # Alarms, timers and reminders.
     r"(闹钟|倒计时|计时器|定时器|定个时|定时关|定时开|提醒我|叫我起床|叫醒我)",
     r"(点|点钟|点半|分|分钟后?|小时后?)(叫我|喊我|提醒)",
@@ -73,7 +86,9 @@ DEFAULT_NATIVE_PATTERNS = (
     r"^(please )?(turn|switch) (on|off|up|down)\b",
     r"\bturn (the|my) .+ (on|off|up|down)\b",
     r"^(the )?(lights?|music|tv|fan) (on|off)$",
-    r"^(please )?(play|pause|stop|resume|skip|next|previous|mute|unmute)\b",
+    r"^(please )?(pause|stop|resume|skip|mute|unmute)\b",
+    r"^(next|previous)( (song|track|one|episode))?$",
+    r"^(please )?play\b(?!.*\b(game|with me)\b)",
     r"\bvolume (up|down|to)\b",
     r"^(please )?(set|start|cancel|snooze) .*\b(alarm|timer|reminder)\b",
     r"^(please )?remind me\b",
@@ -84,6 +99,8 @@ DEFAULT_NATIVE_PATTERNS = (
 
 #: Settings that are never shown or logged.
 SECRET_SETTINGS = ("password", "api_key", "admin_token")
+#: The shortest admin token accepted.
+MIN_ADMIN_TOKEN = 8
 #: Settings kept exactly as typed; every other text setting loses the spaces
 #: and line breaks around it, which a pasted key or name easily brings along.
 _AS_TYPED = ("password", "persona")
@@ -249,6 +266,18 @@ class Settings:
                 raise ValueError(
                     f"{name} must be at least {least}, got {getattr(self, name)}"
                 )
+        token = self.admin_token
+        if token.lower() in _TRUE | _FALSE:
+            # `off` meant as a switch would otherwise be the token "off".
+            raise ValueError(
+                f"admin_token {token!r} reads as a switch, not as a token; leave "
+                "it empty to keep the admin page switched off"
+            )
+        if token and len(token) < MIN_ADMIN_TOKEN:
+            raise ValueError(
+                f"admin_token must be at least {MIN_ADMIN_TOKEN} characters long: "
+                "it is all that protects the admin page, and guesses are not slowed"
+            )
         key = self.api_key
         other = ""
         if key.startswith("sk-ant-"):
@@ -321,6 +350,8 @@ class Settings:
             return {}
         if not isinstance(data, dict) or not isinstance(written, dict):
             raise ValueError(f"{path}: expected a mapping of settings")
+        if path.suffix != ".json":
+            _no_comment_after_a_secret(path, content)
         unknown = sorted(str(key) for key in written if key not in types)
         if unknown:
             raise ValueError(f"{path}: unknown settings {unknown}")
@@ -332,6 +363,31 @@ class Settings:
             where = f"{path}: `{key}`"
             values[key] = _from_file(where, str(types[key]), value, written[key])
         return values
+
+
+def _no_comment_after_a_secret(path: Path, content: bytes) -> None:
+    """Refuse `password: Summer #2024`: YAML reads that as the password Summer.
+
+    A `#` after a space starts a comment. For a password, a key or a token the
+    part that went missing cannot be seen anywhere afterwards, so a comment on
+    the same line is refused; it goes on a line of its own.
+    """
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return
+    lines = content.decode("utf-8", "replace").splitlines()
+    for key, value in root.value:
+        plain = isinstance(value, yaml.ScalarNode) and value.style is None
+        if key.value not in SECRET_SETTINGS or not plain or not value.value:
+            continue
+        mark = value.end_mark
+        rest = lines[mark.line][mark.column :] if mark.line < len(lines) else ""
+        if rest.lstrip().startswith("#"):
+            raise ValueError(
+                f"{path}: `{key.value}` has a # after its value, which starts a "
+                "comment. If the # is part of the value, put the value in "
+                "quotes; if not, move the comment to a line of its own"
+            )
 
 
 def _from_file(where: str, kind: str, value: Any, written: Any) -> Any:
@@ -425,7 +481,9 @@ def _coerce_list(name: str, variable: str, raw: str) -> list[str]:
     also be given as a comma-separated line.
     """
     text = raw.strip()
-    if text.startswith("["):
+    # A JSON array starts with `["` (or is `[]`). A regular expression may
+    # start with a bracket too, as in `[开关]灯`, and is then a line like others.
+    if re.match(r'\[\s*["\]]', text):
         try:
             items = json.loads(text)
         except json.JSONDecodeError as error:

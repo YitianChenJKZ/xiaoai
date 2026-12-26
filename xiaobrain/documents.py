@@ -15,6 +15,17 @@ class NotADocument(ValueError):
     """The upload cannot be turned into text. The message says why."""
 
 
+class TooMuchText(NotADocument):
+    """The upload holds more text than could ever be kept."""
+
+
+def _too_much(what: str, max_chars: int) -> TooMuchText:
+    return TooMuchText(
+        f"This {what} holds more text than can be kept (over {max_chars} "
+        "characters; see document_token_budget). Upload the part that matters."
+    )
+
+
 def document_text(data: bytes, max_chars: int = 0) -> str:
     """The text of an upload: UTF-8 as it is, a PDF through its text layer.
 
@@ -23,6 +34,10 @@ def document_text(data: bytes, max_chars: int = 0) -> str:
     """
     if data[:1024].lstrip().startswith(b"%PDF-"):
         return _pdf_text(data, max_chars)
+    if max_chars and len(data) > 4 * max_chars:
+        # No character takes more than four bytes, so this is over the limit
+        # whatever it says; decoding and measuring it would only cost memory.
+        raise _too_much("file", max_chars)
     try:
         # ``utf-8-sig`` drops the mark that Windows editors put first.
         text = data.decode("utf-8-sig")
@@ -31,6 +46,8 @@ def document_text(data: bytes, max_chars: int = 0) -> str:
     if "\x00" in text:
         # Decodes, but text has no NUL bytes: a binary file, or UTF-16.
         raise NotADocument(NOT_TEXT)
+    if max_chars and len(text) > max_chars:
+        raise _too_much("file", max_chars)
     return text
 
 
@@ -58,11 +75,7 @@ def _pdf_text(data: bytes, max_chars: int = 0) -> str:
                 pages.append(text)
                 size += len(text)
             if max_chars and size > max_chars:
-                raise NotADocument(
-                    f"This PDF holds more text than can be kept (over {max_chars} "
-                    "characters; see document_token_budget). Upload the part "
-                    "that matters."
-                )
+                raise _too_much("PDF", max_chars)
     except NotADocument:
         raise
     except DependencyError as error:

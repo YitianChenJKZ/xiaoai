@@ -44,6 +44,8 @@ somewhere, and a cloud host means it is not a box in your home.
 - The voice is the speaker's own text-to-speech voice.
 - The built-in assistant still handles lights, music, volume, alarms, timers
   and weather. Which phrases stay with it is configurable (`native_patterns`).
+  When the wording is not recognised but the speaker has started to play
+  something for it, xiaobrain leaves that alone as well.
 - Talking over an answer stops it. The log records how much was actually spoken.
 - When the model cannot answer (no credit, network trouble, a declined
   question, no reply within `reply_timeout`), the speaker says so briefly
@@ -146,7 +148,8 @@ Everything is kept in `data_dir`:
 | `mi.token` | the Xiaomi login token |
 
 The admin page offers the same from a browser (upload, memory, log, and a box
-to ask by text). It is off until `admin_token` is set. Open
+to ask by text). It is off until `admin_token` is set, to a random string of at
+least 8 characters (leave it empty to keep the page off). Open
 `http://127.0.0.1:8080/` and enter the token.
 
 ## 3. Run it in the cloud
@@ -193,15 +196,19 @@ All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
 environment; the environment wins over the file, and an empty variable counts
 as not set. A list setting in the environment is a JSON array or one item per
-line (`keywords` may also be separated by commas). Values in a YAML file are
-taken as written: `admin_token: 0612` is the text `0612`, with or without
-quotes.
+line (`keywords` may also be separated by commas). In a YAML file a number
+stays as it was typed (`mi_did: 0612` is the text `0612`). Put a value in
+quotes when it contains ` #`, which would start a comment; for a password, a
+key or a token the program refuses a `#` after the value instead of guessing.
 
 To see what all of that adds up to, with secrets hidden:
 
 ```shell
 pdm run xiaobrain settings
 ```
+
+With `--check` it also tells whether `run` would start: whether a model key is
+there, and whether `XIAOBRAIN_MI_TOKEN`, when set, is a complete login.
 
 The ones that matter most:
 

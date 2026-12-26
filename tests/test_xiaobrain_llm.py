@@ -555,8 +555,47 @@ class ClaudeTests(StoppingEarly, BackendCase):
         for name, reply in cases.items():
             with self.subTest(name):
                 self.fake.reply = reply
-                with self.assertRaises(LLMError):
+                with self.assertRaises(LLMError) as caught:
                     await llm.extract("Extract the reminder.", "…", Reminder)
+                # One line, whatever the validator had to say.
+                self.assertNotIn("\n", str(caught.exception))
+        self.fake.reply = json.dumps({"title": "买牛奶"})
+        with self.assertRaises(LLMError) as caught:
+            await llm.extract("Extract the reminder.", "…", Reminder)
+        self.assertRegex(str(caught.exception), "unusable structured output: minutes")
+
+    async def test_extract_tells_a_refusal_from_bad_output(self):
+        # Declined part way through its JSON: half a document is left. That
+        # is a refusal, with or without a fallback in the request.
+        refusal = {"type": "refusal", "category": "cyber"}
+        self.fake.reply = {
+            "text": REMINDER_JSON[:15],
+            "stop_reason": "refusal",
+            "stop_details": refusal,
+        }
+        for overrides in (
+            {},
+            {"memory_model": "claude-haiku-5-5"},
+            {"fallbacks": False},
+        ):
+            with self.subTest(**overrides), self.assertRaises(LLMRefused) as caught:
+                await self.backend(**overrides).extract("Extract.", "…", Reminder)
+            self.assertIn("cyber", str(caught.exception))
+
+    async def test_extract_names_a_json_reply_that_is_not_json(self):
+        # A gateway that answers 200 and says JSON, with something else inside.
+        llm = self.backend()
+        for body in (
+            "",
+            "<html>Please sign in</html>",
+            '{"content": [',
+            "\ufffd\ufffd",
+        ):
+            self.fake.reply = {"raw": body, "content_type": "application/json"}
+            with self.subTest(body=body), self.assertRaises(LLMError) as caught:
+                await llm.extract("Extract the reminder.", "…", Reminder)
+            self.assertIn("did not answer like the Claude API", str(caught.exception))
+            self.assertIn("api_base", str(caught.exception))
 
     async def test_extract_reports_api_failures(self):
         self.fake.reply = {"status": 401}

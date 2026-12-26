@@ -6,3 +6,4 @@
 xiaobrain-data/
 xiaobrain.yaml
 deploy/xiaobrain.env
+*.env

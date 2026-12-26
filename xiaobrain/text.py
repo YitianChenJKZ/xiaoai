@@ -30,7 +30,10 @@ _STRIKE = re.compile(r"~~(?=\S)(.{1,300}?)(?<=\S)~~")
 _CODE = re.compile(r"`{1,3}([^`\n]{0,2000})`{1,3}")
 _HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
 _QUOTE = re.compile(r"(?m)^[ \t]{0,3}>[ \t]?")
-_LIST_MARK = re.compile(r"(?m)^[ \t]*(?:[-+*•]|\d+[.)])[ \t]+")
+_LIST_MARK = re.compile(r"(?m)^[ \t]*[-+*•][ \t]+")
+#: "1. " at the start of a line. The number is kept and read with a pause:
+#: it may number a step, or be the answer itself ("1969. Apollo 11 landed").
+_NUMBERED = re.compile(r"(?m)^[ \t]*(\d+)[.)][ \t]+")
 _SPACES = re.compile(r"[ \t\r\f\v]+")
 # Symbols between two numbers are read as words, never dropped: "8~10" must
 # not become "810". Only on one line: "2\n* 3" is a list, not a product.
@@ -47,7 +50,8 @@ _PAUSES = "，。？！；：、,.!?;:…"
 
 def _in_url(buffer: str, index: int) -> bool:
     """Whether the character at ``index`` belongs to a URL."""
-    start = buffer.rfind("://", 0, index)
+    # Up to index + 3, so that the colon of "https://" itself counts.
+    start = buffer.rfind("://", 0, index + 3)
     if start < 0:
         return False
     match = None
@@ -131,6 +135,7 @@ def for_speech(text: str) -> str:
     text = _HEADING.sub("", text)
     text = _QUOTE.sub("", text)
     text = _LIST_MARK.sub("", text)
+    text = _NUMBERED.sub(r"\1，", text)
     text = _BOLD.sub(r"\2", text)
     text = _EMPHASIS.sub(r"\1", text)
     text = _STRIKE.sub(r"\1", text)
@@ -163,12 +168,14 @@ def _spoken_line(line: str) -> str:
 
 def speech_seconds(text: str) -> float:
     """Rough time the speaker's built-in TTS needs to say ``text``."""
-    cjk = len(_CJK.findall(text))
-    other = len(re.sub(r"\s+", "", _CJK.sub("", text)))
+    rest = _CJK.sub("", text)
+    cjk = len(text) - len(rest)
+    other = len(re.sub(r"\s+", "", rest))
     return cjk / 4.5 + other / 14.0
 
 
 def estimate_tokens(text: str) -> int:
     """Cheap token estimate, good enough for budgeting uploaded documents."""
-    cjk = len(_CJK.findall(text))
+    # Counted without a list of every character: this runs on megabytes.
+    cjk = len(text) - len(_CJK.sub("", text))
     return cjk + (len(text) - cjk + 3) // 4
