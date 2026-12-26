@@ -170,11 +170,14 @@ async def run_check(
         heard = await asyncio.wait_for(listening, listen_seconds)
         waited = time.monotonic() - asked
         kinds = [a.get("type") for a in heard.raw.get("answers") or []]
+        # For a question this should be one spoken answer. More than that is
+        # taken as something the speaker went on to do (see `native_action`).
+        did = ", read as: the speaker did something itself" * heard.native_action
         report.result(
             OK,
             title,
             f"heard {heard.text!r} after {waited:.1f} s; the built-in assistant "
-            f"answered {heard.native_answer[:40]!r} (answer types: {kinds})",
+            f"answered {heard.native_answer[:40]!r} (answer types: {kinds}{did})",
         )
     except TimeoutError:
         report.result(

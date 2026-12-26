@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any
 
 from xiaobrain.brain import Brain, PendingReply
-from xiaobrain.config import ASKING, Settings
+from xiaobrain.config import ASKING, TELLING, Settings
 from xiaobrain.llm.base import LLMError, LLMRefused
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import Store
@@ -70,7 +70,8 @@ class Engine:
         self.brain = brain
         self.speaker = speaker
         self._native = [re.compile(p, re.IGNORECASE) for p in settings.native_patterns]
-        self._asking = re.compile(ASKING)
+        # Wording that is for the model whatever the speaker went on to play.
+        self._asked = re.compile(f"{ASKING}|{TELLING}", re.IGNORECASE)
         self._answer: asyncio.Task[None] | None = None
         #: Held while an utterance is being dealt with, so `idle` sees the answer
         #: it started and not the one it replaced.
@@ -166,12 +167,14 @@ class Engine:
             if (
                 route == ROUTE_MODEL
                 and utterance.native_action
-                and not self._asking.search(query)
+                and not self._asked.search(query)
             ):
                 # No pattern knew the wording, but the built-in assistant has
-                # started to play something for it ("小猪佩奇", "下一个故事"):
-                # answering would pause that and say it cannot be done. A
-                # question stays with the model whatever the speaker played.
+                # started to play something for it ("小猪佩奇", "下一个故事",
+                # "再来一个" while music plays): answering would pause that
+                # and say it cannot be done. A question, or a request to tell
+                # or explain something ("讲个故事"), stays with the model
+                # whatever the speaker played.
                 route = ROUTE_NATIVE
             self.store.log_utterance(
                 utterance.ts_ms,

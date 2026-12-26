@@ -40,6 +40,17 @@ ASKING = (
     "多少|多久|几个|几勺|几次|还是|有没有|是不是|会不会"
 )
 _COMMAND = rf"^(?!.*(?:{ASKING}))"
+#: A request to the assistant to tell, explain or write something, by its
+#: shape: a verb of speaking with a measure word ("讲个故事", "再讲一个",
+#: "说说你的看法"), not just the character (a song is called "说好不哭").
+TELLING = (
+    r"^(请|麻烦|你|帮我|给我|跟我|和我|给大家|能不能|可不可以|可以|再)*"
+    r"(讲|说|聊|谈|念|背|读)(一)?(个|段|首|点|些|下|讲|说|聊|谈|读|念)"
+    r"|^(请|麻烦|你|帮我|给我)*(写|编|作)(一)?(首|篇|个|段|封|句)"
+    r"|告诉我|解释|介绍一?下|翻译|推荐|帮我(想|写|算|查|分析|总结)"
+    r"|^(please )?(tell|explain|describe|translate|write|teach|recommend|"
+    r"what|why|how|who|when|where|which)\b"
+)
 _POLITE = "(请|帮我|麻烦|给我|能|可以|能不能|可不可以)?(帮我|你)?"
 DEFAULT_NATIVE_PATTERNS = (
     # Devices: a control verb with something to control.

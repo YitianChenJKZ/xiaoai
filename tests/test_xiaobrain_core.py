@@ -1090,31 +1090,36 @@ class EngineTests(Base):
         self.assertEqual(keyword.route("请打开空调")[0], ROUTE_NATIVE)
 
     async def test_what_the_speaker_played_decides_when_the_wording_does_not(self):
-        # No pattern knows a bare title. When the built-in assistant has
-        # started to play something for it, answering would pause that.
+        # No pattern knows a bare title, and "再来一个" follows a joke as
+        # naturally as a song. When the built-in assistant has started to play
+        # something for it, answering would pause that.
         engine, speaker, llm, store = self.engine(continuous=False)
 
-        def heard(text, plays):
-            return Utterance(text, now_ms(), "好的", native_action=plays)
+        async def routed(text, plays):
+            await engine.handle(Utterance(text, now_ms(), "好的", native_action=plays))
+            await engine.idle()
+            return store.recent_utterances(1)[0]["route"]
 
-        await engine.handle(heard("小猪佩奇第三季", plays=True))
-        await engine.handle(heard("海底小纵队", plays=False))
-        await engine.idle()
-        # A question stays with the model whatever the speaker played.
-        await engine.handle(heard("你喜欢什么音乐", plays=True))
-        await engine.idle()
-        routes = [(u["query"], u["route"]) for u in store.recent_utterances()]
-        self.assertEqual(
-            sorted(routes),
-            sorted(
-                [
-                    ("小猪佩奇第三季", ROUTE_NATIVE),
-                    ("海底小纵队", ROUTE_MODEL),
-                    ("你喜欢什么音乐", ROUTE_MODEL),
-                ]
-            ),
-        )
-        self.assertEqual(len(llm.requests), 2)
+        left_alone = """小猪佩奇第三季 周杰伦 晴天 下一个故事 再来一个 换一个 下一个
+            来点说唱 说好不哭 讲不出再见 讲真的 告白气球 听妈妈的话 读你 背对背拥抱
+            写给黄淮 海底小纵队 我要睡觉了""".split()
+        for text in left_alone:
+            with self.subTest(text, plays=True):
+                self.assertEqual(await routed(text, True), ROUTE_NATIVE)
+            with self.subTest(text, plays=False):
+                self.assertEqual(await routed(text, False), ROUTE_MODEL)
+        # A question, or a request to tell, explain or write something, is for
+        # the model whatever the speaker played: the built-in assistant answers
+        # "讲个故事" with a recording.
+        for_the_model = """你喜欢什么音乐 讲个故事 给我讲个睡前故事 讲一个关于恐龙的故事
+            再讲一个 说个笑话 讲讲三国 说说你的看法 念首诗 背一首古诗 帮我写一首诗
+            写一首关于春天的诗 告诉我一个冷知识 解释一下相对论 推荐一本书 翻译一下你好
+            请给我讲个故事 你再讲一个""".split()
+        for_the_model += ["tell me a story", "what is this", "Explain black holes"]
+        for text in for_the_model:
+            with self.subTest(text, plays=True):
+                self.assertEqual(await routed(text, True), ROUTE_MODEL)
+        self.assertEqual(len(llm.requests), len(left_alone) + len(for_the_model))
 
     async def test_two_questions_in_one_look_are_both_part_of_the_conversation(self):
         # After a slow poll two utterances arrive together. The first answer

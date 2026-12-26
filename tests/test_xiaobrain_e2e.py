@@ -171,10 +171,12 @@ class Household:
                 raise AssertionError(f"timed out waiting for {what}")
             await asyncio.sleep(0.01)
 
-    async def say_to_speaker(self, query: str, answer: str = "小爱自己的回答") -> None:
+    async def say_to_speaker(
+        self, query: str, answer: str = "小爱自己的回答", plays: bool = False
+    ) -> None:
         """A person speaks; wait until the service has dealt with it."""
         before = len(self.store.recent_utterances(500))
-        self.cloud.hear(query, answer)
+        self.cloud.hear(query, answer, plays=plays)
 
         def logged() -> bool:
             # Not just "something new": the wake-up after the previous answer
@@ -810,9 +812,17 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tts", kinds)
         self.assertTrue(self.cloud.is_playing)
         self.assertEqual(server.requests, [])
-        # A question is the model's, whatever the speaker made of it.
-        await home.say_to_speaker("给我讲个笑话")
+        # Asked to tell something, the model does, also when the built-in
+        # assistant has answered with a recording: that one is paused.
+        events = len(self.cloud.events)
+        await home.say_to_speaker("给我讲个笑话", "好的，请听笑话", plays=True)
         self.assertIn("八进制", self.cloud.spoken[-1])
+        kinds = [kind for kind, _ in self.cloud.events[events:]]
+        self.assertLess(kinds.index("pause"), kinds.index("tts"))
+        routes = {u["query"]: u["route"] for u in home.store.recent_utterances(10)}
+        self.assertEqual(
+            (routes["小猪佩奇第三季"], routes["给我讲个笑话"]), ("native", "model")
+        )
 
     async def test_a_server_that_is_not_the_api_is_explained(self):
         async def portal(request):

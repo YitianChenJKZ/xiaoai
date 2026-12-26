@@ -45,7 +45,9 @@ somewhere, and a cloud host means it is not a box in your home.
 - The built-in assistant still handles lights, music, volume, alarms, timers
   and weather. Which phrases stay with it is configurable (`native_patterns`).
   When the wording is not recognised but the speaker has started to play
-  something for it, xiaobrain leaves that alone as well.
+  something for it (a bare title, "再来一个" while music plays), xiaobrain
+  leaves that alone as well, unless it was a question or a request to tell or
+  explain something ("讲个故事" is answered by the model).
 - Talking over an answer stops it. The log records how much was actually spoken.
 - When the model cannot answer (no credit, network trouble, a declined
   question, no reply within `reply_timeout`), the speaker says so briefly
