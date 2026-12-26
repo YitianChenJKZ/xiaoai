@@ -243,7 +243,8 @@ class StartScript(unittest.TestCase):
                 f"docker run --rm {settings} {IMAGE} settings --check",
                 "docker rm -f xiaobrain",
                 f"docker run -d --name xiaobrain --restart on-failure {settings} "
-                f"-p 127.0.0.1:8080:8080 -v {self.ctl}/data:/data {IMAGE}",
+                "-p 127.0.0.1:8080:8080 "
+                f"--mount type=bind,source={self.ctl}/data/store,target=/data {IMAGE}",
             ],
         )
         # From the next boot on the system mounts the disk itself, before
@@ -260,6 +261,54 @@ class StartScript(unittest.TestCase):
         code, calls, _ = self.start()
         self.assertEqual((code, calls[0]), (0, "aws ssm get-parameters-by-path"))
         self.assertEqual((self.ctl / "fstab").read_text().splitlines(), table)
+
+    def test_the_container_gets_a_directory_that_only_the_disk_has(self):
+        # `-v` would create a missing directory, and a container started
+        # without the disk would take the empty one for the memory. With
+        # `--mount` and a directory below the mount point it cannot start.
+        script = self.script.read_text()
+        self.assertNotIn(' -v "$DATA"', script)
+        self.assertIn('--mount "type=bind,source=$DATA/store,target=/data"', script)
+        self.assertEqual(self.start()[0], 0)
+        self.assertEqual(
+            sorted(p.name for p in (self.ctl / "data").iterdir()), ["store"]
+        )
+
+    def test_a_disk_from_an_earlier_layout_keeps_its_data(self):
+        # An earlier version of the script gave the container the top of the
+        # disk. Its files move into the directory once, with the container
+        # that runs on the old layout out of the way first.
+        data = self.ctl / "data"
+        (data / "transcripts").mkdir(parents=True)
+        (data / "lost+found").mkdir()
+        (data / "brain.sqlite3").write_text("the household's memory")
+        (data / "mi.token").write_text('{"passToken": "p"}')
+        (data / "transcripts" / "2026-12-24.md").write_text("a day")
+        for state in ("formatted", "mounted", "container"):
+            (self.ctl / state).touch()
+        # A move that was interrupted is picked up where it stopped.
+        (data / ".store").mkdir()
+        (data / ".store" / "memory.md").write_text("notes")
+        code, calls, errors = self.start()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(calls[0], "docker rm -f xiaobrain")
+        self.assertEqual(
+            sorted(p.name for p in data.iterdir()), ["lost+found", "store"]
+        )
+        store = data / "store"
+        self.assertEqual(
+            sorted(p.name for p in store.iterdir()),
+            ["brain.sqlite3", "memory.md", "mi.token", "transcripts"],
+        )
+        self.assertEqual(
+            (store / "brain.sqlite3").read_text(), "the household's memory"
+        )
+        self.assertEqual((store / "transcripts" / "2026-12-24.md").read_text(), "a day")
+        # Done once: the next start moves nothing and removes nothing early.
+        (store / "brain.sqlite3").write_text("newer")
+        code, calls, _ = self.start()
+        self.assertEqual((code, calls[0]), (0, "aws ssm get-parameters-by-path"))
+        self.assertEqual((store / "brain.sqlite3").read_text(), "newer")
 
     def test_values_arrive_exactly_as_stored(self):
         awkward = 'tok\'en "with" $dollar `tick` = and spaces'

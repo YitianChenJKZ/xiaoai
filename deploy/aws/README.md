@@ -142,10 +142,11 @@ restart the service. A changed secret replaces the old token.
 ## Where the memory lives
 
 Memory, documents, logs and the Xiaomi token are on a separate 4 GB disk
-(`DataVolume` in the template), mounted at `/var/lib/xiaobrain`. It is not part
-of the instance, and CloudFormation takes a snapshot of it if the stack is
-deleted or the disk is ever replaced. Docker on the instance waits for that
-disk and does not start without it, so the service can never run on an empty
+(`DataVolume` in the template), mounted at `/var/lib/xiaobrain`; the files are
+in its `store` directory. It is not part of the instance, and CloudFormation
+takes a snapshot of it if the stack is deleted or the disk is ever replaced.
+Docker on the instance waits for that disk, and the container is given a
+directory that exists only on it, so the service can never run on an empty
 memory by accident.
 
 When you run step 3 again later, leave `AmiId` out so the stack keeps the image

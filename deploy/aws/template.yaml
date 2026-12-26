@@ -157,6 +157,21 @@ Resources:
             uuid=$(blkid -s UUID -o value "$DISK")
             echo "UUID=$uuid $DATA xfs defaults,nofail 0 2" >> "$FSTAB"
           fi
+          # The container is given a directory that exists only on the data
+          # disk, and `--mount` does not create what is missing (`-v` would).
+          # Should Docker ever start the container without the disk, it then
+          # fails to start, where it would otherwise run on an empty directory
+          # of the system disk and take that for the household's memory.
+          if [ ! -d "$DATA/store" ]; then
+            # Once: a disk that an earlier version of this script used has the
+            # data at its top. The container on that layout goes first, so
+            # that nothing is written while the files move.
+            docker rm -f xiaobrain >/dev/null 2>&1 || true
+            mkdir -p "$DATA/.store"
+            find "$DATA" -mindepth 1 -maxdepth 1 ! -name .store ! -name lost+found \
+              -exec mv -t "$DATA/.store" {} +
+            mv "$DATA/.store" "$DATA/store"
+          fi
 
           # From here on, whatever fails, the container that was running comes
           # back with the settings it had: a slip in a parameter, or Parameter
@@ -204,7 +219,7 @@ Resources:
           docker run -d --name xiaobrain --restart on-failure \
             "${!settings[@]}" \
             -p 127.0.0.1:8080:8080 \
-            -v "$DATA":/data \
+            --mount "type=bind,source=$DATA/store,target=/data" \
             "$IMAGE"
           SCRIPT
           chmod 755 /usr/local/bin/xiaobrain-start

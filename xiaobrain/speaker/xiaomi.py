@@ -234,6 +234,8 @@ class MiAccount(miservice.MiAccount):
         self._refused: list[dict] = []
         #: Files taken from disk since the last login that worked.
         self._taken: list[dict] = []
+        #: How many token files were taken up so far.
+        self.taken_up = 0
         #: Set when the last login attempt never got an answer from Xiaomi.
         self.unreachable = ""
 
@@ -281,6 +283,7 @@ class MiAccount(miservice.MiAccount):
             return False  # the very file a login was already refused with
         self.token = dict(found)
         self._taken = [*self._taken[-3:], dict(found)]
+        self.taken_up += 1
         self.needs_person = ""
         if not starting:
             log.info("Using the new Xiaomi token file at %s", store.token_path)
@@ -476,6 +479,8 @@ class XiaomiSpeaker(Speaker):
         # account, and with it speaking and listening, for aiohttp's five minutes.
         self.session = session or ClientSession(timeout=ClientTimeout(total=30))
         self._otp_callback = otp_callback
+        #: What is wrong with the login secret in the environment, if anything.
+        self._secret_problem = ""
         self.account: MiAccount | None = None
         self.mina: MiNAService | None = None
         self.miio: MiIOService | None = None
@@ -507,7 +512,16 @@ class XiaomiSpeaker(Speaker):
         if self.account:
             return
         settings = self.settings
-        bootstrap_token(settings.token_path, os.environ.get(TOKEN_ENV))
+        secret = os.environ.get(TOKEN_ENV, "").strip()
+        bootstrap_token(settings.token_path, secret)
+        self._secret_problem = ""
+        if secret:
+            try:
+                decode_token(secret)
+            except SpeakerError as error:
+                # The saved login is in use instead. Should that one fail, the
+                # owner has to be told that the secret is the trouble.
+                self._secret_problem = str(error)
         if not self._can_log_in():
             # Nothing to log in with: say so instead of sending Xiaomi an empty
             # login, which only adds a failed attempt to the account.
@@ -587,12 +601,13 @@ class XiaomiSpeaker(Speaker):
                     "Xiaomi wants to verify this network first; try from your "
                     "home network."
                 )
+            note = f" Note: {self._secret_problem}." if self._secret_problem else ""
             return (
                 f"Xiaomi login failed: {reason}.{hint} Run `xiaobrain login` on "
                 "a computer with a terminal. An unattended host then gets the "
                 f"login from {TOKEN_ENV} (the output of `xiaobrain login "
                 f"--export`) or from the token file copied to "
-                f"{self.settings.token_path}."
+                f"{self.settings.token_path}.{note}"
             )
         if account is not None and account.unreachable:
             # Xiaomi was not reached; the login itself may be perfectly fine.
@@ -700,7 +715,10 @@ class XiaomiSpeaker(Speaker):
         )
         # A token file copied here is used from the next poll on, whether the
         # old login had failed or not.
-        await self.account.refresh()
+        if await self.account.refresh():
+            # Should Xiaomi refuse its token too, that is a first refusal and
+            # is answered with a renewal at once.
+            self._renew_tried = False
         try:
             async with self.session.get(
                 url, cookies=self._cookies(), timeout=ClientTimeout(total=15)
@@ -754,7 +772,12 @@ class XiaomiSpeaker(Speaker):
             or self._failures % RENEW_EVERY == 0
         ):
             self._renew_tried = True
+            taken_up = self.account.taken_up
             if await self._renew():
+                if self.account.taken_up != taken_up:
+                    # Nothing was asked of Xiaomi: a new token file was taken
+                    # up. It has not had a renewal of its own yet.
+                    self._renew_tried = False
                 return  # poll again right away with the new token
             if self.account.unreachable:
                 # The renewal never got an answer, which says nothing about the

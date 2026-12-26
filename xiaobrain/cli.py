@@ -118,7 +118,8 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
     if check:
         from xiaobrain.speaker.xiaomi import TOKEN_ENV, decode_token
 
-        get_llm(settings)  # raises without a key for this provider
+        llm = get_llm(settings)  # raises without a key for this provider
+        asyncio.run(llm.close())
         if secret := os.environ.get(TOKEN_ENV, "").strip():
             decode_token(secret)
         if settings.admin_token_problem:

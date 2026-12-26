@@ -376,6 +376,18 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
                 await host.start()
             await host.say_to_speaker("给我讲个笑话")
         self.assertIn("八进制", self.cloud.spoken[-1])
+        # When that saved login runs out, the owner who has just stored a new
+        # secret must be told that the secret is the trouble.
+        self.cloud.expire_service_tokens()
+        self.cloud.expire_pass_tokens()
+        self.cloud.hear("还在吗")
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        self.assertIn(
+            "Note: XIAOBRAIN_MI_TOKEN is not valid (it may have been cut short)",
+            host.speaker.last_error,
+        )
 
     async def test_cloud_host_starts_from_an_exported_token(self):
         # On a personal computer: log in once and export the token.
@@ -603,6 +615,50 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         await fresh.connect()
         self.assertTrue(await fresh.login())
         return json.loads((self.data / "mi.token").read_text())
+
+    async def test_a_copied_login_gets_a_renewal_of_its_own(self):
+        # The host's login has run out and it has been failing for a while.
+        # The file that arrives holds a good login whose service tokens are
+        # stale (an export from some days ago). Their refusal is the first
+        # one for this login and is answered with a renewal at once, not
+        # after the long wait between attempts of a run of failures.
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text((self.data / "mi.token").read_text())
+        host = Household(
+            self, self.cloud, server, "claude", host_data, account="", password=""
+        )
+        await host.start()
+        self.cloud.expire_service_tokens()
+        self.cloud.expire_pass_tokens()
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        await self.log_in_at_home(laptop)
+        self.cloud.expire_service_tokens()  # the new passToken stays good
+        refused = []
+        recover = host.speaker._recover
+
+        async def counting(error):
+            refused.append(str(error))
+            await recover(error)
+
+        host.speaker._recover = counting
+        host.speaker._failures = 20  # the next attempt of this run is far off
+        renewals = self.cloud.passtoken_logins
+        host_token.write_text((self.data / "mi.token").read_text())
+        await host.say_to_speaker("给我讲个笑话")
+        self.assertIn("八进制", self.cloud.spoken[-1])
+        self.assertLessEqual(len(refused), 2, refused)
+        self.assertGreater(self.cloud.passtoken_logins, renewals)
+        self.assertEqual(host.speaker.last_error, "")
+        self.assertEqual(self.cloud.password_logins, 2)  # both made at home
 
     async def test_a_copied_token_survives_a_request_made_before_it_was_noticed(self):
         # The owner copies the new file and at once presses "Say it on the
