@@ -509,6 +509,72 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         failed = [kind for kind, _ in self.cloud.events].count("login-failed")
         self.assertEqual(failed, 1)
 
+    async def test_a_new_token_file_ends_every_wait_for_it(self):
+        # A login that has run out is what the service waits for a person
+        # with, and the waits are long: a minute between polls, and up to a
+        # quarter of an hour between attempts to connect after a restart. The
+        # person who has just copied the new file there is not made to sit
+        # them out. (These are the waits of a real deployment.)
+        server = await self.model_server(FakeAnthropic)
+        laptop = Household(self, self.cloud, server, "claude", self.data)
+        await laptop.start()
+        await laptop.speaker.login()
+        await laptop.stop()
+        host_data = Path(self.tmp.name) / "host"
+        host_data.mkdir()
+        host_token = host_data / "mi.token"
+        host_token.write_text((self.data / "mi.token").read_text())
+
+        def service() -> Household:
+            host = Household(
+                self, self.cloud, server, "claude", host_data, account="", password=""
+            )
+            host.speaker.backoff = 1.0
+            return host
+
+        def run_out() -> None:
+            self.cloud.expire_service_tokens()
+            self.cloud.expire_pass_tokens()
+
+        async def copy_new_login() -> None:
+            await self.log_in_at_home(laptop)
+            host_token.write_text((self.data / "mi.token").read_text())
+
+        # While it listens.
+        host = service()
+        await host.start()
+        run_out()
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        await copy_new_login()
+        await host.until(lambda: not host.speaker.last_error, "hearing again")
+        await host.stop()
+
+        # Restarted with a login that has run out meanwhile.
+        run_out()
+        host = service()
+        host.task = asyncio.create_task(host.engine.run())
+        await host.until(lambda: "xiaobrain login" in host.engine.last_error, "why")
+        await copy_new_login()
+        await host.until(lambda: host.engine.state == "listening", "the new login")
+        await host.stop()
+
+        # Started without any login; the first one arrives later, half of it
+        # at first, which is no reason to ask Xiaomi for anything.
+        text = host_token.read_text()
+        host_token.unlink()
+        requests = self.cloud.login_requests
+        host = service()
+        host.task = asyncio.create_task(host.engine.run())
+        await host.until(lambda: "No Xiaomi login yet" in host.engine.last_error, "why")
+        host_token.write_text(text[: len(text) // 2])
+        await asyncio.sleep(1.2)
+        self.assertEqual(host.engine.state, "waiting for speaker")
+        host_token.write_text(text)
+        await host.until(lambda: host.engine.state == "listening", "the first login")
+        self.assertEqual(self.cloud.login_requests, requests)
+
     async def test_the_same_dead_file_copied_again_costs_nothing(self):
         # A host that cannot renew, with a login whose tokens have run out.
         # A request to the speaker has its token rejected, so the host takes
@@ -1638,7 +1704,9 @@ class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
         events = len(cloud.events)
         for _ in range(3):
             await speaker._recover(LoginRejected("HTTP 401"))
-        self.assertEqual(self.sleeps, [2.0, 60.0, 60.0])
+        # (A minute is waited a second at a time, with a look at the token
+        # file in between.)
+        self.assertEqual(self.sleeps, [2.0] + [1.0] * 120)
         self.assertIn("rejected the account or password", speaker.last_error)
         kinds = [kind for kind, _ in cloud.events[events:]]
         self.assertEqual(kinds, ["login-failed"])

@@ -170,7 +170,7 @@ class Engine:
                 log.error(
                     "Cannot reach the speaker: %s. Retrying in %ds.", error, delay
                 )
-                await asyncio.sleep(delay)
+                await self.speaker.wait_to_connect(delay)
                 delay = min(delay * 2, 900.0)
             else:
                 self.state, self.last_error = "listening", ""

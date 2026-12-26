@@ -196,9 +196,10 @@ the password when the saved login has expired) and update the secret. The new
 secret replaces the old token at the next start.
 
 Where you can reach the data directory, copying a new `mi.token` over the old
-one does the same without a restart: the service notices the file within a
-second and uses it. The file you put there is trusted, so an older copy put
-there by mistake stops the service from hearing until the right one is back.
+one does the same without a restart: the service notices the file within a few
+seconds and uses it, also while it waits for a login that works. The file you
+put there is trusted, so an older copy put there by mistake stops the service
+from hearing until the right one is back.
 
 The host must stay on, because the service polls for speech all the time. The
 examples are configured that way.

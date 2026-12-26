@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +26,11 @@ class Speaker(abc.ABC):
     @abc.abstractmethod
     async def start(self) -> None:
         """Connect and get ready to listen."""
+
+    async def wait_to_connect(self, seconds: float) -> None:
+        """Wait after a ``start()`` that failed, before the next one. Ends
+        sooner when something has changed that makes a new try worthwhile."""
+        await asyncio.sleep(seconds)
 
     @abc.abstractmethod
     async def listen(self) -> Utterance:

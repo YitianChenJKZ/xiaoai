@@ -108,6 +108,17 @@ def _is_login(token: Any) -> bool:
     return isinstance(token, dict) and all(key in token for key in PASS_TOKEN_KEYS)
 
 
+def _holds_login(path: str | Path) -> bool:
+    """Whether the token file at ``path`` holds a login. One that is there but
+    empty, or cut short on its way, does not: nothing can start from it."""
+    try:
+        return _is_login(json.loads(Path(path).read_text(encoding="utf-8")))
+    except (FileNotFoundError, ValueError):
+        return False
+    except OSError:
+        return True  # there, but not readable here: left to whoever can
+
+
 def _as_saved(token: Any) -> Any:
     """``token`` as it reads back from the file (JSON has lists, not tuples)."""
     return json.loads(json.dumps(token))
@@ -654,14 +665,7 @@ def bootstrap_token(token_path: str | Path, encoded: str | None) -> bool:
     marker = path.with_name(path.name + ".secret")
     digest = hashlib.sha256(encoded.strip().encode()).hexdigest()
     applied = marker.read_text().strip() if marker.exists() else ""
-    # A file that is there but holds no login (empty, cut short on its way)
-    # counts as missing: the service could not start from it.
-    try:
-        saved = _is_login(json.loads(path.read_text(encoding="utf-8")))
-    except (FileNotFoundError, ValueError):
-        saved = False
-    except OSError:
-        saved = True  # there, but not readable here: left to whoever can
+    saved = _holds_login(path)
     if saved and applied == digest:
         return False
     try:
@@ -785,6 +789,27 @@ class XiaomiSpeaker(Speaker):
         if not self.hardware:
             raise SpeakerError("Cannot tell the speaker model; set `hardware`.")
         log.info("Using speaker %r (model %s)", self.device.get("name"), self.hardware)
+
+    async def wait_to_connect(self, seconds: float) -> None:
+        """Wait, but not past the arrival of a new token file. When a login has
+        run out that file is all the service is waiting for, and its owner,
+        who has just put it there, is watching."""
+        before = self._to_go_on_with()
+        while seconds > 0:
+            step = min(1.0, seconds)
+            await asyncio.sleep(step)
+            seconds -= step
+            if self.account is not None:
+                await self.account.refresh()
+            if self._to_go_on_with() != before:
+                return
+
+    def _to_go_on_with(self) -> Any:
+        """Differs when the next try has another login, or another token for
+        hearing, to work with than the last one had."""
+        if self.account is None:  # there was nothing at all to log in with
+            return _holds_login(self.settings.token_path)
+        return self.account.taken_up, (self.account.held or {}).get("micoapi")
 
     async def devices(self) -> list[dict[str, Any]]:
         """All speakers on the account. Logs in when needed."""
@@ -1009,9 +1034,8 @@ class XiaomiSpeaker(Speaker):
         blocked = bool(self.account.needs_person)
         if (
             (rejected and not self._renew_tried)
-            # While the login waits for a person, asking costs nothing (the
-            # account only looks at the token file), and it is how a newly
-            # copied token file gets noticed.
+            # While the login waits for a person, asking costs nothing: the
+            # account only looks at the token file.
             or (rejected and blocked)
             or self._failures % RENEW_EVERY == 0
         ):
@@ -1033,7 +1057,7 @@ class XiaomiSpeaker(Speaker):
             if help_text != self.last_error:
                 log.error(help_text)
             self.last_error = help_text
-            await asyncio.sleep(60.0 * self.backoff)
+            await self.wait_to_connect(60.0 * self.backoff)
             return
         await asyncio.sleep(min(15.0, 2.0 ** min(self._failures, 4)) * self.backoff)
 
