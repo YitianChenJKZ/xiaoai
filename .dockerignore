@@ -3,7 +3,8 @@
 # and xiaobrain's data and settings, which hold the Xiaomi login token, API
 # keys, conversations and memories.
 .venv/
-xiaobrain-data/
-xiaobrain.yaml
-deploy/xiaobrain.env
-*.env
+**/xiaobrain-data/
+**/xiaobrain.yaml
+**/xiaobrain.json
+**/*.env
+config/

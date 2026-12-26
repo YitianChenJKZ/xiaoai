@@ -47,7 +47,9 @@ STAND_INS = {
     "docker": """
         echo "docker $*" >> "$LOG"
         case "$1" in
-          login) cat > /dev/null;;
+          login)  # the password comes on standard input, never as an argument
+            [ "$(cat)" = "ecr-password" ] && [ "$2 $3 $4" = "--username AWS --password-stdin" ] ||
+              { echo "docker login: not used as expected" >&2; exit 1; };;
           start) [ -e "$CTL/container" ] || exit 1; echo "old container started" >> "$LOG";;
           rm) rm -f "$CTL/container";;
           run)
@@ -76,9 +78,10 @@ with open(os.environ["CTL"] + "/container-env.json", "w") as out:
     "mount": """
         echo "mount" >> "$LOG"
         if [ -e "$CTL/mount-fails" ]; then echo "mount: wrong fs type" >&2; exit 32; fi
+        [ -d "$2" ] || { echo "mount: $2: mount point does not exist." >&2; exit 32; }
         touch "$CTL/mounted"
     """,
-    "sleep": "exit 0",
+    "sleep": 'echo "sleep $1" >> "$CTL/sleeps"',
 }
 
 
@@ -209,10 +212,19 @@ class StartScript(unittest.TestCase):
             "RemainAfterExit=yes",
             "ExecStart=/usr/local/bin/xiaobrain-start",
             "ExecStop=/usr/bin/docker stop xiaobrain",
+            "Wants=network-online.target",
             "Restart=on-failure",
             "RestartSec=60",
         ):
             self.assertIn(line, unit.splitlines())
+        # The script can be run, and the unit is known, enabled for the next
+        # boot and started now.
+        after_unit = rendered.split("\nUNIT\n", 1)[1].split()
+        self.assertEqual(
+            " ".join(after_unit),
+            "systemctl daemon-reload systemctl enable --now xiaobrain",
+        )
+        self.assertIn("chmod 755 /usr/local/bin/xiaobrain-start\n", rendered)
         # Failures stop the script, also in the middle of a pipeline.
         self.assertIn("set -euo pipefail", self.script.read_text().splitlines())
         # The admin page stays on the instance's loopback.
@@ -235,6 +247,11 @@ class StartScript(unittest.TestCase):
         code, calls, errors = self.start()
         self.assertEqual(code, 0, errors)
         self.assertEqual(calls[:2], [f"mkfs -t xfs {self.ctl}/disk", "mount"])
+        # The registry is the host in the image's name, and its password is
+        # not on a command line.
+        registry = IMAGE.split("/", 1)[0]
+        self.assertIn(f"docker login --username AWS --password-stdin {registry}", calls)
+        self.assertNotIn("ecr-password", "\n".join(calls))
         settings = "-e ANTHROPIC_API_KEY -e XIAOBRAIN_TIMEZONE"
         self.assertEqual(
             calls[-4:],
@@ -283,27 +300,44 @@ class StartScript(unittest.TestCase):
         (data / "lost+found").mkdir()
         (data / "brain.sqlite3").write_text("the household's memory")
         (data / "mi.token").write_text('{"passToken": "p"}')
+        # Names a careless move would trip over or leave behind.
+        for name in (".hidden", "a name with spaces.md", "-dash.txt"):
+            (data / name).write_text(name)
         (data / "transcripts" / "2026-12-24.md").write_text("a day")
         for state in ("formatted", "mounted", "container"):
             (self.ctl / state).touch()
-        # A move that was interrupted is picked up where it stopped.
+        # A move that was interrupted is picked up where it stopped, and what
+        # it already brought over is not replaced by a file of the same name.
         (data / ".store").mkdir()
         (data / ".store" / "memory.md").write_text("notes")
+        (data / "memory.md").write_text("written later by something else")
         code, calls, errors = self.start()
         self.assertEqual(code, 0, errors)
         self.assertEqual(calls[0], "docker rm -f xiaobrain")
         self.assertEqual(
-            sorted(p.name for p in data.iterdir()), ["lost+found", "store"]
+            sorted(p.name for p in data.iterdir()), ["lost+found", "memory.md", "store"]
         )
         store = data / "store"
         self.assertEqual(
             sorted(p.name for p in store.iterdir()),
-            ["brain.sqlite3", "memory.md", "mi.token", "transcripts"],
+            [
+                "-dash.txt",
+                ".hidden",
+                "a name with spaces.md",
+                "brain.sqlite3",
+                "memory.md",
+                "mi.token",
+                "transcripts",
+            ],
+        )
+        self.assertEqual(
+            (store / "a name with spaces.md").read_text(), "a name with spaces.md"
         )
         self.assertEqual(
             (store / "brain.sqlite3").read_text(), "the household's memory"
         )
         self.assertEqual((store / "transcripts" / "2026-12-24.md").read_text(), "a day")
+        self.assertEqual((store / "memory.md").read_text(), "notes")
         # Done once: the next start moves nothing and removes nothing early.
         (store / "brain.sqlite3").write_text("newer")
         code, calls, _ = self.start()
@@ -318,8 +352,14 @@ class StartScript(unittest.TestCase):
             XIAOBRAIN_NATIVE_PATTERNS="^(开灯|关灯)$\n音量.{0,4}(大|小)",
             XIAOBRAIN_ADMIN_TOKEN=awkward,
             MI_USER="13800138000",
+            MI_PASS="  spaces at both ends  ",  # only the line break goes
             PATH="/nowhere",  # not a setting: must not reach this script either
             Notes="set up in December",
+            # Not settings either: a name is taken whole and as it is written.
+            xiaobrain_model="lower case",
+            MI_USERX="x",
+            XXIAOBRAIN_MODEL="x",
+            **{"ANTHROPIC_API_KEY.bak": "sk-ant-old-key"},
         )
         code, _, errors = self.start()
         self.assertEqual(code, 0, errors)
@@ -331,10 +371,18 @@ class StartScript(unittest.TestCase):
                 "XIAOBRAIN_NATIVE_PATTERNS": "^(开灯|关灯)$\n音量.{0,4}(大|小)",
                 "XIAOBRAIN_ADMIN_TOKEN": awkward,
                 "MI_USER": "13800138000",
+                "MI_PASS": "  spaces at both ends  ",
             },
         )
-        self.assertIn("Skipping /xiaobrain/PATH", errors)
-        self.assertIn("Skipping /xiaobrain/Notes", errors)
+        for skipped in (
+            "PATH",
+            "Notes",
+            "xiaobrain_model",
+            "MI_USERX",
+            "XXIAOBRAIN_MODEL",
+            "ANTHROPIC_API_KEY.bak",
+        ):
+            self.assertIn(f"Skipping /xiaobrain/{skipped} ", errors)
 
     def test_a_mistake_in_a_setting_keeps_the_old_container(self):
         self.assertEqual(self.start()[0], 0)
@@ -414,6 +462,10 @@ class StartScript(unittest.TestCase):
         code, calls, errors = self.start()
         self.assertEqual((code, calls), (1, []))
         self.assertIn("data disk is not attached", errors)
+        # It is attached a moment after the instance starts: three minutes
+        # are waited for it.
+        waits = (self.ctl / "sleeps").read_text().split()
+        self.assertEqual(sum(int(w) for w in waits if w != "sleep"), 180)
 
 
 if __name__ == "__main__":

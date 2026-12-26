@@ -168,8 +168,11 @@ Resources:
             # that nothing is written while the files move.
             docker rm -f xiaobrain >/dev/null 2>&1 || true
             mkdir -p "$DATA/.store"
-            find "$DATA" -mindepth 1 -maxdepth 1 ! -name .store ! -name lost+found \
-              -exec mv -t "$DATA/.store" {} +
+            find "$DATA" -mindepth 1 -maxdepth 1 ! -name .store ! -name lost+found -print0 |
+              while IFS= read -r -d "" item; do
+                # What an interrupted move already brought over is never replaced.
+                [ -e "$DATA/.store/${!item##*/}" ] || mv -- "$item" "$DATA/.store/"
+              done
             mv "$DATA/.store" "$DATA/store"
           fi
 

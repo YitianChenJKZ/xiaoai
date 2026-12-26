@@ -1802,6 +1802,34 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
                 shown = await self.run_cli("settings", **env)
                 self.assertEqual(shown.returncode, 0, shown.stderr)
 
+    async def test_a_password_with_an_at_sign_or_a_space_is_hidden_too(self):
+        for password in ("p@ssW0rd", "correct horse staple", "a:b@c", "S3cretPw"):
+            with self.subTest(password):
+                shown = await self.run_cli(
+                    "settings",
+                    XIAOBRAIN_API_BASE=f"https://gatewayuser:{password}@gateway.example/v1",
+                )
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+                self.assertIn("api_base: https://***@gateway.example/v1", shown.stdout)
+                for part in (
+                    "gatewayuser",
+                    "ssW0rd",
+                    "horse",
+                    "staple",
+                    "b@c",
+                    "S3cret",
+                ):
+                    self.assertNotIn(part, shown.stdout + shown.stderr)
+
+    async def test_a_database_that_is_not_one_is_named_in_one_line(self):
+        (Path(self.tmp.name) / "brain.sqlite3").write_text("this is not a database")
+        for command in (("log",), ("ask", "你好"), ("memory", "list")):
+            with self.subTest(command):
+                done = await self.run_cli(*command)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("Error: the database in", done.stderr)
+                self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
+
     async def test_an_older_python_is_told_so(self):
         # Before any import that only a newer Python understands.
         script = (

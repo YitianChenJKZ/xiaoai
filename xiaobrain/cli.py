@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import sys
 from contextlib import suppress
 from datetime import datetime
@@ -132,7 +133,7 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
         elif field.name in SECRET_SETTINGS:
             shown = "(set)" if value else "(not set)"
         elif field.name == "api_base":
-            shown = _without_password(value)
+            shown = _without_password(value, one_address=True)
         elif field.name == "native_patterns" and value == list(DEFAULT_NATIVE_PATTERNS):
             shown = f"(the {len(value)} built-in patterns)"
         elif isinstance(value, str):
@@ -143,12 +144,16 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
 
 
 #: A user name and password inside an address: https://user:password@host/.
-_USERINFO = re.compile(r"(?<=://)[^/\s@]+@")
+#: Up to the last @ before the path, since a password may hold one itself. In
+#: a line of text an address ends at a space; a setting is one address and its
+#: password may hold spaces as well.
+_USERINFO = re.compile(r"(?<=://)[^/?#\s]*@")
+_USERINFO_OF_ONE = re.compile(r"(?<=://)[^/?#]*@")
 
 
-def _without_password(text: str) -> str:
+def _without_password(text: str, one_address: bool = False) -> str:
     """``text`` with the credentials inside any address in it left out."""
-    return _USERINFO.sub("***@", text)
+    return (_USERINFO_OF_ONE if one_address else _USERINFO).sub("***@", text)
 
 
 class _NoPasswords(logging.Formatter):
@@ -531,6 +536,10 @@ def main(argv: list[str] | None = None) -> None:
             cmd_log(settings, options.n)
     except (LLMError, DocumentTooLarge, ValueError, OSError) as error:
         raise SystemExit(f"Error: {error}")
+    except sqlite3.Error as error:
+        raise SystemExit(
+            f"Error: the database in {settings.data_path} cannot be used: {error}"
+        )
     except Exception as error:
         from xiaobrain.speaker.xiaomi import SpeakerError
 

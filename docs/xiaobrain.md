@@ -204,8 +204,8 @@ All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
 environment; the environment wins over the file, and an empty variable counts
 as not set. A list setting in the environment is a JSON array or one item per
-line (`keywords` may also be separated by commas); a value that starts with `[`
-is always read as a JSON array. In a YAML file a number
+line (`keywords` may also be separated by commas, `,` `，` or `、`); a value
+that starts with `[` is always read as a JSON array. In a YAML file a number
 stays as it was typed (`mi_did: 0612` is the text `0612`). Put a value in
 quotes when it contains ` #`, which would start a comment; for a password, a
 key or a token the program refuses a `#` after the value instead of guessing.

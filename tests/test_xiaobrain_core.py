@@ -284,7 +284,6 @@ class SettingsTests(unittest.TestCase):
                 (typed.session_idle_minutes, typed.keywords), (3.0, ["嘿"])
             )
             for text in (
-                '{"admin_token": true}',
                 '{"admin_token": 1.5}',
                 '{"max_tokens": "many"}',
                 "{broken",
@@ -292,6 +291,69 @@ class SettingsTests(unittest.TestCase):
                 path.write_text(text)
                 with self.subTest(text), self.assertRaises(ValueError):
                     Settings.load(path, env={})
+            # JSON's own false is `admin_token: off` once more: the page stays
+            # off and the speaker starts.
+            for word in ("true", "false"):
+                path.write_text('{"admin_token": %s}' % word)
+                with self.subTest(word):
+                    loaded = Settings.load(path, env={})
+                    self.assertEqual(loaded.admin_token, word)
+                    self.assertIn("reads as a switch", loaded.admin_token_problem)
+
+    def test_a_mistake_next_to_a_secret_does_not_print_it(self):
+        # The message goes to a terminal, a container log or the journal.
+        slips = {
+            # Text that YAML cannot read without quotes.
+            "password: @home-2024-Secret\nprovider: claude\n": "line 1, column 11",
+            "provider: claude\napi_key: !sk-ant-Secret key\n": "cannot be read",
+            "admin_token: *home-2024-Secret\n": "line 1",
+            "password: home: 2024-Secret\n": "line 1",
+            # Text that YAML reads as a list or a mapping.
+            "admin_token: [home-2024-Secret]\n": "`admin_token`: expected text",
+            "password: {home-2024-Secret}\n": "`password`: expected text",
+            "api_key: [sk-ant-Secret, two]\n": "`api_key`: expected text",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "xiaobrain.yaml"
+            for text, expected in slips.items():
+                path.write_text(text, encoding="utf-8")
+                with self.subTest(text):
+                    with self.assertRaises(ValueError) as caught:
+                        Settings.load(path, env={})
+                    message = str(caught.exception)
+                    self.assertIn(expected, message)
+                    self.assertIn("quotes", message)
+                    self.assertNotIn("Secret", message)
+            # What is not a secret is still shown, which is what helps.
+            path.write_text("max_tokens: many\n")
+            with self.assertRaisesRegex(ValueError, "got 'many'"):
+                Settings.load(path, env={})
+
+    def test_the_model_address_has_to_be_one(self):
+        # Before any client is built from it: the HTTP library answers a slip
+        # with fifty lines of traceback. The value may carry a password.
+        for bad in (
+            "http://user:S3cretPw@127.0.0.1:notaport/",
+            "gateway.example/v1",
+            "ftp://gateway.example/v1",
+            "https://",
+            "http://[::1/v1",
+            "https://gateway.example/v1\tpasted",
+        ):
+            with self.subTest(bad):
+                with self.assertRaises(ValueError) as caught:
+                    Settings.load(env={"XIAOBRAIN_API_BASE": bad})
+                self.assertIn("api_base is not an address", str(caught.exception))
+                self.assertNotIn("S3cretPw", str(caught.exception))
+        for fine in (
+            "https://gateway.example/v1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080/v1",
+            "https://family:p@ss W0rd@gateway.example:8443/v1/",
+        ):
+            with self.subTest(fine):
+                loaded = Settings.load(env={"XIAOBRAIN_API_BASE": fine})
+                self.assertEqual(loaded.api_base, fine)
 
     def test_the_example_file_lists_every_setting(self):
         example = (ROOT / "xiaobrain.yaml.example").read_text(encoding="utf-8")
@@ -319,6 +381,18 @@ class SettingsTests(unittest.TestCase):
             load(XIAOBRAIN_NATIVE_PATTERNS=patterns[0]).native_patterns, patterns[:1]
         )
         self.assertEqual(load(XIAOBRAIN_KEYWORDS='["嘿", "请"]').keywords, ["嘿", "请"])
+        # The commas Chinese is typed with separate keywords too: one keyword
+        # "请问，请，帮我" would never match anything that is said.
+        for typed in (
+            "请问,请, 帮我",
+            "请问，请，帮我",
+            "请问、请、帮我",
+            "请问， 请、帮我,",
+        ):
+            with self.subTest(typed):
+                self.assertEqual(
+                    load(XIAOBRAIN_KEYWORDS=typed).keywords, ["请问", "请", "帮我"]
+                )
         # An empty variable means "not set", as an empty key in a file does.
         blank = load(
             XIAOBRAIN_CONTINUOUS="",

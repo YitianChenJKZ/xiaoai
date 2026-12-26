@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from urllib.parse import urlsplit
 import yaml
 
 PROVIDERS = ("claude", "openai")
@@ -30,7 +31,8 @@ DEFAULT_NAMES = {"claude": "Claude", "openai": "ChatGPT"}
 _APPLIANCE = "灯|空调|电视|风扇|窗帘|加湿器|净化器|扫地机|热水器|插座|暖气|地暖|音箱"
 _WHEN = "今天|明天|后天|大后天|现在|今晚|明早|这周|本周|下周|周末|外面"
 _MEDIA = (
-    "的歌|的音乐|的专辑|歌曲|音乐|歌|相声|评书|广播|电台|儿歌|白噪音|故事|戏曲|新闻"
+    "的歌|的音乐|的专辑|歌曲|音乐|歌|相声|评书|广播|电台|儿歌|白噪音|故事|戏曲|新闻|"
+    "新闻联播|摇篮曲|钢琴曲|小夜曲|催眠曲"
 )
 _NUMBER = r"[\d一二两三四五六七八九十百半]"
 #: What the assistant performs on request. Asked for one of these, the model
@@ -62,77 +64,112 @@ FOLLOW_UP = (
 # A command does not ask about something. "关灯" is one, "关灯玩手机伤眼睛吗"
 # and "空调的工作原理是什么" are for the model, so the open-ended command
 # patterns give way when one of these appears.
-_ABOUT = "呢|什么|怎么|怎样|如何|为何|好处|坏处|原理|历史|区别|意思|哪(?!吒)|谁"
-_COMMAND = rf"^(?!.*(?:吗|{_ABOUT}))"
+_ABOUT = "呢|什么|怎么|怎样|如何|为何|好处|坏处|原理|历史|区别|意思|发明|哪(?!吒)|谁"
+# How much, how long, whether or not: what a question about cooking or about
+# a setting is made of ("把火关了以后还要焖多久", "空调开多少度最省电").
+_HOW_MUCH = (
+    "多少|多久|多大|多高|多长|多远|会不会|是不是|有没有|够不够|对不对|要不要|该不该|"
+    "几(?=分钟|小时|个|天|勺|次|步)|(?:合适|最好|比较好)$"
+)
+# "我把火关了" reports something; it does not ask for it.
+_TOLD = "(?!我(?:把|已经|刚|先|就))"
+_COMMAND = rf"^(?!.*(?:吗|{_ABOUT}|{_HOW_MUCH})){_TOLD}"
 # A polite request is still a command ("能把灯关了吗", "帮我关一下灯好吗"), and
 # only the speaker knows whether something is on ("灯关了吗"). The patterns
-# that allow the 吗 match the whole utterance, so a question that merely
-# contains a command ("关掉空调会更省电吗") does not pass.
-_REQUEST = rf"^(?!.*(?:{_ABOUT}))"
+# that allow the 吗 match the whole utterance and take no clause before the
+# device, so a question that merely contains a command ("关掉空调会更省电吗",
+# "睡觉前要把空调关了吗") does not pass.
+_REQUEST = rf"^(?!.*(?:{_ABOUT}|{_HOW_MUCH})){_TOLD}"
 _POLITE = r"(?:(?:你)?(?:能不能|可不可以|能|可以)|麻烦(?:你)?|请(?:你)?)?(?:帮我|给我)?"
 _TAG = r"(?:好吗|可以吗|行吗|好不好|行不行|吗|吧)?"
+_WHERE = "[^要该前后时]{0,6}"
 _SWITCH = "打开|关闭|关掉|关上|关了|开启|启动|开开|开一下|关一下|开(?!心)|关(?!心|于|系|注|键)"
 # What follows a play verb is a title, and titles are full of question words
 # ("十万个为什么", "历史故事", "你还要我怎样"): only a plain question gives way.
-_PLAY = r"^(?!.*(?:吗|呢|什么|怎么|如何|为何|哪(?!吒)|谁))"
-# The bare "放…" is the loosest pattern, so it gives way to more: quantities and
-# choices are what a cooking question is made of ("放多少盐", "放葱还是放蒜").
-_PUT = rf"^(?!.*(?:吗|{_ABOUT}|多少|几|多久|还是))"
+_PLAY = r"^(?!.*(?:呢|什么|怎么|如何|为何|哪(?!吒)|谁|(?<!好)(?<!可以)(?<!行)吗))"
+_PLEASE = "(好吗|可以吗|行吗|好不好|行不行|吧)?"
+# The loose "放…" patterns give way to more, because that is also what is
+# said at the stove: quantities, choices and what goes into the pan
+# ("放多少盐", "放葱还是放蒜", "放两勺酱油够不够").
+_FOOD = "盐|糖|醋|酱油|葱|姜|蒜|辣椒|胡椒|味精|鸡精|淀粉|料酒|蚝油|生抽|老抽"
+_PUT = rf"^(?!.*(?:吗|{_ABOUT}|{_HOW_MUCH}|几|还是|行不行|{_FOOD}))"
+# A forecast is asked for; why it rains, or what to do when it does, is not.
+_FORECAST = r"^(?!.*(?:为什么|为何|怎么办|是怎么|什么好|做什么|干什么|玩什么|不准))"
 DEFAULT_NATIVE_PATTERNS = (
     # Devices: a control verb with something to control.
     rf"{_COMMAND}(请|帮我|麻烦|给我)?(打开|关闭|关掉|关上|开启|启动|开一下|关一下)",
     rf"{_COMMAND}.*把.{{1,10}}(打开|关掉|关上|关了|关闭|开开|调高|调低|调到|调成|调亮|调暗)",
-    rf"{_REQUEST}{_POLITE}({_SWITCH})(一下|下|个)?.{{0,6}}({_APPLIANCE}){_TAG}$",
-    rf"{_REQUEST}{_POLITE}把?.{{0,6}}({_APPLIANCE})(给我)?({_SWITCH})(一下)?{_TAG}$",
-    rf"{_REQUEST}{_POLITE}把?.{{0,6}}({_APPLIANCE}|音量|声音|温度|亮度).{{0,3}}(调|开)?(高|低|亮|暗|大|小|响|轻)一?(点|些)儿?{_TAG}$",
-    rf"{_REQUEST}.{{0,6}}({_APPLIANCE})(是不是)?还?(开|关)(着|了)(吗|没|没有)?$",
+    rf"{_REQUEST}{_POLITE}({_SWITCH})(一下|下|个)?{_WHERE}({_APPLIANCE}){_TAG}$",
+    rf"{_REQUEST}{_POLITE}把?{_WHERE}({_APPLIANCE})(给我)?({_SWITCH})(一下)?{_TAG}$",
+    rf"{_REQUEST}{_POLITE}把?{_WHERE}({_APPLIANCE}|音量|声音|亮度).{{0,3}}(调|开)?(高|低|亮|暗|大|小|响|轻)一?(点|些)儿?{_TAG}$",
+    rf"{_REQUEST}{_POLITE}把?{_WHERE}({_APPLIANCE}).{{0,3}}(大声|小声|静音|大点声|小点声)(一)?(点|些)?{_TAG}$",
+    # Is it on? Not "should it be": "睡觉前要把空调关了吗" asks for advice.
+    rf"{_REQUEST}(?!.*(?:要|该|得把|必须)).{{0,8}}({_APPLIANCE})(是不是)?还?(开|关)(上|好|掉)?(着|了)(吗|没|没有)?$",
     rf"{_COMMAND}.*({_APPLIANCE}).{{0,8}}(打开|开一下|关掉|关上|关了|关闭|关一下|调到|调高|调低|调成|度$)",
+    rf"{_COMMAND}.*({_APPLIANCE}).{{0,6}}(开到|切到|切换到|换到|设为|设成|模式|档|摇头)",
+    rf"{_REQUEST}.{{0,6}}({_APPLIANCE}).{{0,2}}太(亮|暗|冷|热|吵)了(吧)?$",
     rf"{_COMMAND}.*(调高|调低|调亮|调暗|调大|调小|亮一点|暗一点)",
     rf"{_COMMAND}.*(分钟|小时|点|点钟|点半)(之)?后?.{{0,3}}(开|关|打开|关闭|关掉).{{0,6}}({_APPLIANCE})",
+    # Curtains and robot vacuums have verbs of their own.
+    rf"{_REQUEST}{_POLITE}(把)?[^要该]{{0,4}}窗帘.{{0,2}}(拉上|拉开|合上|拉起来|升起来|降下来)(一半|一点|一些)?{_TAG}$",
+    rf"{_REQUEST}{_POLITE}(拉上|拉开|合上).{{0,4}}窗帘{_TAG}$",
+    rf"{_REQUEST}.{{0,3}}(扫地机|拖地机).{{0,4}}(开始|停止|暂停|继续|回去|回充|充电|打扫|清扫|扫地|拖地)",
+    r"^(开始|停止|暂停|继续)(扫地|拖地|清扫|打扫)(吧)?$",
+    r"^(请)?(关机|重启)(吧)?$",
     # Volume.
     rf"{_COMMAND}.*(音量|声音).{{0,4}}(大|小|高|低|调|百分)",
     rf"^把?(音量|声音)(调到|调成|调|开到|到)?(百分之)?{_NUMBER}+吧?$",
     r"^把?(音量|声音)(加|减|增|降)(大|小|高|低)?一?(点|些|格|档)?儿?吧?$",
-    rf"{_COMMAND}(大声|小声|大点声|小点声|声音大|声音小|静音|取消静音)",
+    rf"^{_POLITE}再?(大声|小声|大点声|小点声|声音大|声音小)(一)?(点|些)?儿?{_TAG}$",
+    rf"^(静音|取消静音)(模式)?{_TAG}$",
     r"^(声音|音量)?再?调?(大|小|响|轻)一?(点|些)儿?声?吧?$",
     r"^((声音|音量)太(大|小|响|吵|高|低)|太(大声|小声|吵|响))了吧?$",
     # Music and other media: asking for something to be played.
-    rf"{_PLAY}(请|帮我|给我)?(播放|放|听(?!说|到|见|懂|过|了|着|完|不|得)|来(?=一?(首|点|个|段|些|曲))|唱)(一?(首|点|个|下|些|段|遍|曲))?.{{0,12}}({_MEDIA})$",
-    r"^(请|帮我|给我)?(播放(?!器|量|列表|记录)|(放|来|唱)一?(首|曲))",
+    rf"{_PLAY}(请|麻烦)?(帮我|给[^放播听]{{1,3}})?(播放|放|听(?!说|到|见|懂|过|了|着|完|不|得)|来(?=一?(首|点|个|段|些|曲))|唱)(一?(首|点|个|下|些|段|遍|曲))?.{{0,12}}({_MEDIA}){_PLEASE}$",
+    # A poem is recited by the model: "来首古诗" is not a song.
+    r"^(请|麻烦)?(帮我|给[^放播]{1,3})?(播放(?!器|量|列表|记录)|(放|来|唱)一?(首|曲)(?!.{0,8}(诗|词)$))",
     # Not 来点 or 来个 without a word for what: "来个笑话" and "来点建议" are
     # requests to the assistant.
-    rf"{_COMMAND}(请|帮我|给我)?(放(一?(点|个|些|段)|一下)|唱一?个)",
-    rf"{_PUT}(请|帮我|给我)?放(?!假|下|弃|心|松|学|手|大|过|开|在|到|进|出|慢|任|多|这|那|冰).{{1,8}}$",
-    r"^(?!.*(吗|呢)$)(我想听|我要听|想听)(?!听|你|他|她|大家|一下|说|到|见|懂|不|详细|更多|完整|实话|真话|具体|一个建议|建议|意见|答案|原因|解释|重点|结论).{1,12}$",
+    rf"{_PUT}(请|帮我|给我)?(放(一?(点|个|些|段)|一下)|唱一?个)",
+    rf"{_PUT}(请|帮我|给我)?放(?!假|下|弃|心|松|学|手|大|过|开|在|到|进|出|慢|任|多|这|那|冰|寒|暑|屁|风筝|鞭炮|烟花).{{1,8}}$",
+    r"^(?!.*(吗|呢)$)(?!.*(笑话|知识|道理|看法|想法)$)(我想听|我要听|想听)(?!听|你|他|她|大家|一下|说|到|见|懂|不|关于|详细|更多|完整|实话|真话|具体|一个建议|建议|意见|答案|原因|解释|重点|结论).{1,12}$",
     rf"^随便(播放|放|播|(来|唱|听)(一?(首|点|个|段|些))?.{{0,12}}({_MEDIA})$)",
-    # Controlling what is playing.
-    r"^(请)?(暂停|停止|停|别说了|别放了|别唱了|闭嘴|安静)(播放)?(音乐|歌曲|歌)?(吧|了|一下)?$",
-    r"^(继续|接着|恢复)(播放|放|播|听|唱)(音乐|歌曲|歌|故事)?(吧|了|一下)?$",
+    # Controlling what is playing, or whoever is talking.
+    r"^(请)?(你)?(先)?(暂停|停止|停一停|停一下|停下来|停下|停|别说了|别说话|别讲了|别念了|别放了|别唱了|别吵了|不听了|不要说了|不用说了|闭嘴|安静点|安静一点|安静)(一下)?(播放)?(音乐|歌曲|歌)?(吧|了|一下)?$",
+    r"^别(放|唱|说|吵|念|讲)了.{1,6}$",
+    r"^把?(音乐|歌|歌曲|广播|电台|故事)(给我)?(关掉|关了|关闭|停了|停掉|停|暂停)(吧)?$",
+    r"^(继续|接着|恢复)(播放|放|播|听|唱)(刚才的|刚才那首|之前的)?(音乐|歌曲|歌|故事)?(吧|了|一下)?$",
     # With 首, 曲, 集 and 章 only: 下一个, 再来一个, 换一个 and 换个故事 are
     # just as natural after a joke or a story the model told, and there they
     # must reach the model. While something plays, `native_action` tells.
-    r"^(播放|放|听)?(下|上)一(首|曲|集|章)(歌|歌曲|音乐)?(吧)?$",
-    r"^(换(一)?(首|曲)(歌|歌曲)?|换(一)?个(歌|台|电台|频道)|换歌|换台|换首别的|切歌|再来一(首|曲)|单曲循环|循环播放|列表循环|随机播放|顺序播放)(吧)?$",
-    rf"^(跳过|快进|快退)(这首|这首歌|这一首|这个|这集|这一集|片头|片尾|广告|到?{_NUMBER}+(秒|秒钟|分钟|分|分半))?(吧|一下)?$",
+    r"^(播放|放|听|跳到|切到|换到)?(下|上)一(首|曲|集|章)(歌|歌曲|音乐)?(吧)?$",
+    r"^(换(一)?(首|曲)(歌|歌曲)?|换(一)?个(歌|台|电台|频道)|换歌|换台|换首别的|切歌|再来一(首|曲))(吧)?$",
+    r"^换(一)?首.{1,10}的(歌)?(吧)?$",
+    r"^(这首|这个|这歌).{0,6}(换一?(首|个)|下一首|切歌)(吧)?$",
+    r"^(单曲循环|循环播放|列表循环|随机播放|顺序播放)(这首歌|这首|这个)?(吧)?$",
+    r"^(收藏|取消收藏)(这首|这个|这)?(歌|歌曲|音乐|曲子)?$",
+    rf"^(跳过|快进|快退|后退|倒退)(这首|这首歌|这一首|这个|这集|这一集|片头|片尾|广告|到?{_NUMBER}+(秒|秒钟|分钟|分|分半))?(吧|一下)?$",
     r"^(重播|重新播放|从头播放|从头开始播放|再放一遍|再播一遍)(吧|一下)?$",
     # Only the speaker knows what it is playing.
     r"^(?=.*(歌|曲|唱))(这|这个|现在放的|现在播放的|正在放的|刚才放的|刚才那首)首?(歌|歌曲|曲子|音乐)?(的名字)?(是|叫)?(什么|谁)(歌|歌曲|音乐|曲子|名字|唱的|的歌|名|来着)?$",
-    # Alarms, timers and reminders.
-    r"(闹钟|倒计时|计时器|定时器|定个时|定时关|定时开|提醒我|叫我起床|叫醒我)",
+    # Alarms, timers and reminders. Who invented the alarm clock is a question.
+    rf"{_REQUEST}.*(闹钟|倒计时|计时器|定时器|定个时|定时关|定时开|提醒我(?!一下)|叫我起床|叫醒我)",
     r"(点|点钟|点半|分|分钟|小时)(以后|之后|后)?(叫我|喊我|提醒)",
     rf"(定时|计时){_NUMBER}",
     rf"{_REQUEST}(开始|停止|结束|取消|暂停|继续)(计时|倒计时)",
     rf"{_COMMAND}.*(分钟|小时)(以后|之后|后)(关机|关闭|关掉|停止|暂停|休眠)",
     # Weather, asked as a forecast rather than as a question about how it works.
-    r"(天气|空气质量)(怎么样|如何|好不好|好吗|怎样)",
+    r"(天气|空气质量|空气)(怎么样|如何|好不好|好吗|怎样)",
     r"天气(预报)?$",
-    rf"({_WHEN}).{{0,8}}(天气|气温|温度|多少度|几度|冷不冷|热不热|下雨|下雪|有雨|有雪|有没有雨|有没有雪|带伞|刮风|雾霾)",
+    rf"{_FORECAST}.*({_WHEN}).{{0,8}}(天气|气温|温度|多少度|几度|冷不冷|热不热|下雨|下雪|有雨|有雪|有没有雨|有没有雪|带伞|刮风|风大|降温|升温|雾霾|紫外线)",
+    rf"^({_WHEN})(出门)?(要|需要|该|适合)?穿(什么|多少)(衣服)?(好|合适)?$",
+    rf"^({_WHEN}).{{0,4}}穿(羽绒服|外套|短袖|棉袄|毛衣|秋裤)(吗)?$",
     r"(会不会|会|要)(下雨|下雪)吗",
     rf"^({_WHEN})?(会|要|还)?(很)?(冷|热|下雨|下雪|有雨|有雪|刮风)(了)?吗$",
     rf"^({_WHEN})?(出门)?(需要|要不要|用不用|要|用)带伞(吗)?$",
     # English.
     r"^(please )?(turn|switch) (on|off|up|down)\b",
-    r"\bturn (the|my) .+ (on|off|up|down)\b",
+    r"^(?!(why|how|what|when|who|where|should|do we|does|did)\b).*\bturn (the|my) .+ (on|off|up|down)\b",
     r"^(the )?(lights?|music|tv|fan) (on|off)$",
     r"^(please )?(pause|stop|resume|skip|mute|unmute)\b",
     r"^(next|previous)( (song|track|one|episode))?$",
@@ -317,6 +354,20 @@ class Settings:
                 raise ValueError(
                     f"{name} must be at least {least}, got {getattr(self, name)}"
                 )
+        if self.api_base:
+            # The value is not repeated: it may carry a user name and password.
+            try:
+                address = urlsplit(self.api_base)
+                usable = address.scheme in ("http", "https") and bool(address.hostname)
+                address.port  # a port that is not a number raises
+            except ValueError:
+                usable = False
+            if not usable or any(char in self.api_base for char in "\t\r\n"):
+                raise ValueError(
+                    "api_base is not an address the model client can use; it "
+                    "looks like https://gateway.example/v1 (with a number for "
+                    "the port, if there is one)"
+                )
         key = self.api_key
         other = ""
         if key.startswith("sk-ant-"):
@@ -408,8 +459,19 @@ class Settings:
                 # and a phone number with its `+` as a plain number; a setting
                 # that is text keeps what was written.
                 written = yaml.load(content, Loader=yaml.BaseLoader)
-        except (yaml.YAMLError, ValueError) as error:
-            raise ValueError(f"{path} cannot be read as settings: {error}") from error
+        except yaml.YAMLError as error:
+            # Not the line itself: it may be the one with the password on it.
+            mark = getattr(error, "problem_mark", None)
+            where = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
+            what = getattr(error, "problem", None) or "it is not valid YAML"
+            what = re.sub(r"'[^']*'", "…", what)  # YAML quotes what it found
+            raise ValueError(
+                f"{path} cannot be read as settings{where}: {what}. A value that "
+                "starts with a character such as @ ! * % [ { or contains `: ` "
+                "has to be put in quotes"
+            ) from None
+        except ValueError as error:
+            raise ValueError(f"{path} cannot be read as settings: {error}") from None
         if data is None:
             return {}
         if not isinstance(data, dict) or not isinstance(written, dict):
@@ -424,15 +486,18 @@ class Settings:
             value = data[key]
             if value is None or value == "":
                 continue  # a key left empty in the file means "not set here"
-            if key == "admin_token" and isinstance(written[key], str):
-                # Always the text that was typed, also for `off` or `0`: what
-                # cannot serve as a token keeps the admin page off and says so
-                # (`admin_token_problem`), as the same word in the environment
-                # does. It never stops the speaker from starting.
-                values[key] = written[key]
+            if key == "admin_token" and isinstance(written[key], (str, bool)):
+                # Always the text that was typed, also for `off` or `0` (and
+                # JSON's false): what cannot serve as a token keeps the admin
+                # page off and says so (`admin_token_problem`), as the same
+                # word in the environment does. It never stops the speaker
+                # from starting.
+                typed = written[key]
+                values[key] = typed if isinstance(typed, str) else str(typed).lower()
                 continue
             where = f"{path}: `{key}`"
-            values[key] = _from_file(where, str(types[key]), value, written[key])
+            shown = key not in SECRET_SETTINGS
+            values[key] = _from_file(where, str(types[key]), value, written[key], shown)
         return values
 
 
@@ -461,12 +526,19 @@ def _no_comment_after_a_secret(path: Path, content: bytes) -> None:
             )
 
 
-def _from_file(where: str, kind: str, value: Any, written: Any) -> Any:
+def _from_file(
+    where: str, kind: str, value: Any, written: Any, shown: bool = True
+) -> Any:
     """One value from a settings file, converted for its setting or refused.
 
     ``value`` is what the file format made of it, ``written`` the text as typed
-    (for JSON, the same value again).
+    (for JSON, the same value again). A password, key or token is not repeated
+    in the message (``shown`` false).
     """
+    if not shown:
+        value_text = written_text = "what is written there"
+    else:
+        value_text, written_text = repr(value), repr(written)
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
     if "list" in kind:
         typed = value if isinstance(value, list) else [value]
@@ -480,25 +552,28 @@ def _from_file(where: str, kind: str, value: Any, written: Any) -> Any:
     if "bool" in kind:
         if isinstance(value, bool):
             return value
-        raise ValueError(f"{where}: expected true or false, got {written!r}")
+        raise ValueError(f"{where}: expected true or false, got {written_text}")
     if "int" in kind:
         if isinstance(value, int) and not isinstance(value, bool):
             return value
-        raise ValueError(f"{where}: expected a whole number, got {written!r}")
+        raise ValueError(f"{where}: expected a whole number, got {written_text}")
     if "float" in kind:
         if is_number:
             return float(value)
-        raise ValueError(f"{where}: expected a number, got {written!r}")
+        raise ValueError(f"{where}: expected a number, got {written_text}")
     text = _text_value(value, written)
     if text is not None:
         return text
     if isinstance(value, bool):
         # Not guessed: `device_name: yes` is more likely a slip than a name.
         raise ValueError(
-            f"{where}: {written!r} reads as true or false; put it in quotes if "
-            "it is meant as text, or leave the setting out"
+            f"{where}: {written_text} reads as true or false; put it in quotes "
+            "if it is meant as text, or leave the setting out"
         )
-    raise ValueError(f"{where}: expected text, got {value!r}")
+    raise ValueError(
+        f"{where}: expected text, got {value_text}. Text that starts with [ or "
+        "{ has to be put in quotes"
+    )
 
 
 def _text_value(value: Any, written: Any) -> str | None:
@@ -567,4 +642,5 @@ def _coerce_list(name: str, variable: str, raw: str) -> list[str]:
         return items
     if "\n" in text or name != "keywords":
         return [line.strip() for line in text.splitlines() if line.strip()]
-    return [part.strip() for part in text.split(",") if part.strip()]
+    # A keyword is a spoken prefix and holds no comma, of either script.
+    return [part.strip() for part in re.split("[,，、]", text) if part.strip()]
