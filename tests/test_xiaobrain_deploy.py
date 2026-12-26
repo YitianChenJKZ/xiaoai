@@ -614,7 +614,8 @@ class OnServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             docker = Path(tmp) / "docker"
             docker.write_text(
-                '#!/bin/bash\nif [ "$2" = -i ]; then cat; else printf "%s|" "$@"; fi\n'
+                '#!/bin/bash\n[ "$1" = ps ] && echo xiaobrain && exit\n'
+                'if [ "$2" = -i ]; then cat; else printf "%s|" "$@"; fi\n'
             )
             docker.chmod(0o755)
             path = f"{tmp}:{os.environ['PATH']}"
@@ -629,7 +630,7 @@ class OnServer(unittest.TestCase):
 
     def test_diagnose_against_the_simulated_cloud(self):
         done, calls = self.run_it("diagnose")
-        encoded = self.sent(calls).split()[1]
+        encoded = re.search(r"echo (\S{100,}) \| base64", self.sent(calls))[1]
         scope = {"__name__": "diagnose"}
         exec(base64.b64decode(encoded).decode(), scope)
 
@@ -658,6 +659,24 @@ class OnServer(unittest.TestCase):
         self.assertIn("ok, 1 records, last '今天星期几'", out.getvalue())
         self.assertIn("playback status", out.getvalue())
         self.assertNotIn(token["passToken"], out.getvalue())
+
+    def test_a_server_that_is_still_starting_says_so(self):
+        _, calls = self.run_it("log")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("docker", "journalctl", "tail"):
+                (Path(tmp) / name).write_text(
+                    "#!/bin/sh\n" + ("exit 1\n" if name == "docker" else "echo $0\n")
+                )
+                (Path(tmp) / name).chmod(0o755)
+            ran = subprocess.run(
+                ["sh", "-c", self.sent(calls)],
+                capture_output=True,
+                text=True,
+                env={"PATH": f"{tmp}:{os.environ['PATH']}"},
+            )
+        self.assertEqual(ran.returncode, 1)
+        self.assertIn("needs about five minutes", ran.stdout)
+        self.assertIn("journalctl", ran.stdout)
 
     def test_other_commands(self):
         done, calls = self.run_it("quiet", "5")

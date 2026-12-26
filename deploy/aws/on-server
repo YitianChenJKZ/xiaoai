@@ -28,6 +28,16 @@ REGION = (
 )
 #: What one Systems Manager command can carry, with room to spare.
 MAX_FILE = 40_000
+#: Goes in front of every command that needs the container: on a new server
+#: Docker is still being installed for some minutes.
+READY = (
+    "if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx xiaobrain; then "
+    "echo 'xiaobrain is not running there. A new server needs about five minutes; "
+    "after that, this is what its start-up says:'; "
+    "tail -n 5 /var/log/cloud-init-output.log; "
+    "journalctl -u xiaobrain -u docker -n 25 --no-pager; "
+    "docker logs --tail 25 xiaobrain 2>&1; exit 1; fi; "
+)
 
 
 def aws(*args: str) -> str:
@@ -42,8 +52,9 @@ def aws(*args: str) -> str:
     return done.stdout
 
 
-def on_server(command: str) -> int:
+def on_server(command: str, ready: bool = True) -> int:
     """Run a shell command on the instance and print what it says."""
+    command = READY * ready + command
     stack = json.loads(
         aws("cloudformation", "describe-stacks", "--stack-name", "xiaobrain")
     )["Stacks"][0]
@@ -111,7 +122,9 @@ def main(args: list[str]) -> int:
             "--value",
             args[1],
         )
-        return on_server("systemctl restart xiaobrain && echo Restarted.")
+        return on_server(
+            "systemctl restart xiaobrain && echo Restarted.", ready=False
+        )
     if args == ["diagnose"]:
         script = Path(__file__).with_name("diagnose.py").read_bytes()
         return on_server(
