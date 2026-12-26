@@ -58,7 +58,10 @@ with open(os.environ["CTL"] + "/container-env.json", "w") as out:
         esac
     """,
     "mountpoint": '[ -e "$CTL/mounted" ]',
-    "blkid": '[ -e "$CTL/formatted" ]',
+    "blkid": """
+        [ -e "$CTL/formatted" ] || exit 2
+        if [ "$1" = "-s" ]; then echo "1c0ffee0-data-disk"; fi
+    """,
     "mkfs": 'echo "mkfs $*" >> "$LOG"; touch "$CTL/formatted"',
     "mount": 'echo "mount" >> "$LOG"; touch "$CTL/mounted"',
     "sleep": "exit 0",
@@ -125,9 +128,11 @@ class StartScript(unittest.TestCase):
         script = here_document(
             user_data(), "cat > /usr/local/bin/xiaobrain-start <<'SCRIPT'", "SCRIPT"
         )
-        # Only the two paths differ from what runs on the instance.
+        # Only these three paths differ from what runs on the instance.
         script = re.sub(r"(?m)^DATA=.*$", f"DATA={self.ctl}/data", script)
         script = re.sub(r"(?m)^DISK=.*$", f"DISK={self.ctl}/disk", script)
+        script = re.sub(r"(?m)^FSTAB=.*$", f"FSTAB={self.ctl}/fstab", script)
+        (self.ctl / "fstab").write_text("UUID=root-disk / xfs defaults 0 0\n")
         self.script = self.dir / "xiaobrain-start"
         self.script.write_text(script, encoding="utf-8")
         (self.ctl / "disk").touch()  # the data disk is attached
@@ -181,12 +186,21 @@ class StartScript(unittest.TestCase):
         )
         self.assertIn("ExecStart=/usr/local/bin/xiaobrain-start", unit)
         self.assertIn("Restart=on-failure", unit)
-        # The admin page stays on the instance's loopback, and Docker does not
-        # start the container at boot, before the data disk is mounted.
-        script = self.script.read_text()
-        self.assertIn("-p 127.0.0.1:8080:8080", script)
-        self.assertIn("--restart on-failure", script)
-        self.assertNotIn("unless-stopped", script)
+        # The admin page stays on the instance's loopback.
+        self.assertIn("-p 127.0.0.1:8080:8080", self.script.read_text())
+        # Docker starts a container again by itself after a crash, so it is
+        # made to wait for the data disk; the drop-in is in place before
+        # Docker is first started.
+        drop_in = here_document(
+            rendered,
+            "cat > /etc/systemd/system/docker.service.d/xiaobrain-data.conf <<'DROPIN'",
+            "DROPIN",
+        )
+        self.assertEqual(drop_in, "[Unit]\nRequiresMountsFor=/var/lib/xiaobrain\n")
+        self.assertLess(
+            rendered.index("xiaobrain-data.conf"),
+            rendered.index("systemctl enable --now docker"),
+        )
 
     def test_first_boot_formats_mounts_and_starts(self):
         code, calls, errors = self.start()
@@ -202,13 +216,20 @@ class StartScript(unittest.TestCase):
                 f"-p 127.0.0.1:8080:8080 -v {self.ctl}/data:/data {IMAGE}",
             ],
         )
-        # A reboot mounts the disk again without formatting it; a restart of
-        # the service does neither.
+        # From the next boot on the system mounts the disk itself, before
+        # Docker starts; without the disk the machine still comes up.
+        table = (self.ctl / "fstab").read_text().splitlines()
+        mount_line = f"UUID=1c0ffee0-data-disk {self.ctl}/data xfs defaults,nofail 0 2"
+        self.assertEqual(table, ["UUID=root-disk / xfs defaults 0 0", mount_line])
+        # A disk that was not mounted for once is mounted again without being
+        # formatted; a restart of the service does neither, and the line in
+        # the table is written once.
         (self.ctl / "mounted").unlink()
         code, calls, _ = self.start()
         self.assertEqual((code, calls[0]), (0, "mount"))
         code, calls, _ = self.start()
         self.assertEqual((code, calls[0]), (0, "aws ssm get-parameters-by-path"))
+        self.assertEqual((self.ctl / "fstab").read_text().splitlines(), table)
 
     def test_values_arrive_exactly_as_stored(self):
         awkward = 'tok\'en "with" $dollar `tick` = and spaces'

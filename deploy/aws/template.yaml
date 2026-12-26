@@ -114,6 +114,17 @@ Resources:
           #!/bin/bash
           set -euo pipefail
           dnf install -y docker
+          # Docker starts a container again by itself after a crash or a power
+          # loss. It must find the data disk mounted then, not the empty
+          # directory underneath: the start script below puts the disk into
+          # /etc/fstab, and this makes Docker wait for that mount at every boot
+          # (and not start at all without it).
+          mkdir -p /etc/systemd/system/docker.service.d
+          cat > /etc/systemd/system/docker.service.d/xiaobrain-data.conf <<'DROPIN'
+          [Unit]
+          RequiresMountsFor=/var/lib/xiaobrain
+          DROPIN
+          systemctl daemon-reload
           systemctl enable --now docker
 
           # Runs at every boot and on `systemctl restart xiaobrain`: mount the
@@ -126,6 +137,7 @@ Resources:
           IMAGE=${ImageUri}
           DATA=/var/lib/xiaobrain
           DISK=/dev/sdf
+          FSTAB=/etc/fstab
 
           # The data disk is attached a moment after the instance starts.
           for _ in $(seq 1 90); do
@@ -138,6 +150,12 @@ Resources:
             blkid "$DISK" >/dev/null 2>&1 || mkfs -t xfs "$DISK"
             mkdir -p "$DATA"
             mount "$DISK" "$DATA"
+          fi
+          if ! grep -q "[[:space:]]$DATA[[:space:]]" "$FSTAB"; then
+            # From the next boot on the system mounts the disk itself, before
+            # Docker starts. `nofail` keeps a machine without it reachable.
+            uuid=$(blkid -s UUID -o value "$DISK")
+            echo "UUID=$uuid $DATA xfs defaults,nofail 0 2" >> "$FSTAB"
           fi
 
           # From here on, whatever fails, the container that was running comes
@@ -180,8 +198,8 @@ Resources:
           docker run --rm "${!settings[@]}" "$IMAGE" settings >/dev/null
           docker rm -f xiaobrain 2>/dev/null || true
           # The admin page listens on the instance's loopback only. Docker
-          # restarts the container when it fails, but not when the machine
-          # boots: then this script starts it, once the data disk is mounted.
+          # starts the container again when it fails, and after a crash of the
+          # machine, with the settings it has; this script then replaces it.
           docker run -d --name xiaobrain --restart on-failure \
             "${!settings[@]}" \
             -p 127.0.0.1:8080:8080 \

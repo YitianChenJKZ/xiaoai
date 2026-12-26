@@ -1,0 +1,8 @@
+# Local things that must never travel with an image build (`fly deploy` and
+# older Docker builders upload the whole directory): the virtual environment,
+# and xiaobrain's data and settings, which hold the Xiaomi login token, API
+# keys, conversations and memories.
+.venv/
+xiaobrain-data/
+xiaobrain.yaml
+deploy/xiaobrain.env
