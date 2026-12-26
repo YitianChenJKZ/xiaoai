@@ -15,6 +15,7 @@ _SOFT_LIMIT = 60
 _HARD_LIMIT = 240
 
 _CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
+_CJK_RUN = re.compile(_CJK.pattern + "+")
 # Every pattern below is bounded so that no input, however odd, takes more than
 # linear time: this runs on the loop that is listening to the speaker.
 _MD_LINK = re.compile(r"\[([^\]\n]{1,200})\]\([^)\s]{1,2000}\)")
@@ -176,6 +177,6 @@ def speech_seconds(text: str) -> float:
 
 def estimate_tokens(text: str) -> int:
     """Cheap token estimate, good enough for budgeting uploaded documents."""
-    # Counted without a list of every character: this runs on megabytes.
-    cjk = len(text) - len(_CJK.sub("", text))
+    # Counted run by run, without a list or a copy: this runs on megabytes.
+    cjk = sum(run.end() - run.start() for run in _CJK_RUN.finditer(text))
     return cjk + (len(text) - cjk + 3) // 4

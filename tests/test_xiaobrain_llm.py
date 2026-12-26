@@ -50,6 +50,19 @@ TIME_TAG = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \w+\] ")
 _AMBIENT = re.compile(r"^(ANTHROPIC|OPENAI)_|^(ALL|HTTPS?|NO)_PROXY$", re.IGNORECASE)
 
 
+#: Bodies that claim to be JSON and are not: what a gateway sends when it
+#: answers every address with its own page, or cuts a reply short.
+NOT_JSON_AFTER_ALL: dict[str, Any] = {
+    f"called json: {name}": {"raw": body, "content_type": "application/json"}
+    for name, body in {
+        "nothing": "",
+        "a page": "<html><body>Please sign in</body></html>",
+        "cut off": '{"id": "msg_1", "type": "message", "content": [{"type": "te',
+        "not utf-8": "登录".encode("utf-16-le"),
+    }.items()
+}
+
+
 class Reminder(BaseModel):
     """A small schema for the structured-output tests."""
 
@@ -516,6 +529,7 @@ class ClaudeTests(StoppingEarly, BackendCase):
                 "raw": "event: message_start\ndata: {not json\n\n",
                 "content_type": "text/event-stream",
             },
+            **NOT_JSON_AFTER_ALL,
         }
         llm = self.backend()
         for name, reply in replies.items():
@@ -826,6 +840,7 @@ class OpenAITests(StoppingEarly, BackendCase):
                 "raw": f"data: {chunk}\n\ndata: [DONE]\n\n",
                 "content_type": "text/event-stream",
             },
+            **NOT_JSON_AFTER_ALL,
         }
         llm = self.backend()
         for name, reply in replies.items():

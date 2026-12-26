@@ -34,7 +34,7 @@ def document_text(data: bytes, max_chars: int = 0) -> str:
     """
     if data[:1024].lstrip().startswith(b"%PDF-"):
         return _pdf_text(data, max_chars)
-    if max_chars and len(data) > 4 * max_chars:
+    if max_chars and len(data) > 4 * max_chars + 3:
         # No character takes more than four bytes, so this is over the limit
         # whatever it says; decoding and measuring it would only cost memory.
         raise _too_much("file", max_chars)
@@ -46,7 +46,7 @@ def document_text(data: bytes, max_chars: int = 0) -> str:
     if "\x00" in text:
         # Decodes, but text has no NUL bytes: a binary file, or UTF-16.
         raise NotADocument(NOT_TEXT)
-    if max_chars and len(text) > max_chars:
+    if max_chars and len(text.strip()) > max_chars:
         raise _too_much("file", max_chars)
     return text
 

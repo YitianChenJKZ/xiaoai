@@ -1473,6 +1473,8 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
     async def run_cli(self, *args: str, stdin: str | None = None, **env: str):
         environment = {
             **os.environ,
+            # Not the developer's own: an SDK also looks there for a sign-in.
+            "HOME": self.tmp.name,
             "XIAOBRAIN_DATA_DIR": self.tmp.name,
             "XIAOBRAIN_API_BASE": self.server.base_url,
             "XIAOBRAIN_API_KEY": "test-key",
@@ -1544,7 +1546,7 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(shown.returncode, 0, shown.stderr)
         lines = dict(line.split(": ", 1) for line in shown.stdout.splitlines())
-        self.assertEqual(lines["api_base"], "https://family:***@gateway.example/v1")
+        self.assertEqual(lines["api_base"], "https://***@gateway.example/v1")
         self.assertEqual(
             (lines["api_key"], lines["admin_token"], lines["password"]),
             ("(set)", "(set)", "(set)"),
@@ -1555,6 +1557,61 @@ class CommandLine(unittest.IsolatedAsyncioTestCase):
         self.assertIn("built-in patterns", lines["native_patterns"])
         for secret in ("hunter2", "a-long-admin-token", "xiaomi-password", "test-key"):
             self.assertNotIn(secret, shown.stdout + shown.stderr)
+
+    async def test_a_password_in_the_address_stays_out_of_the_log(self):
+        # A gateway's address may carry a user name and password, and with
+        # --verbose the HTTP client and the SDK log the address of every
+        # request. The lines stay; the password does not.
+        base = self.server.base_url.replace("://", "://family:hunter2-SECRET@")
+        for provider, server_type in (("claude", None), ("openai", FakeOpenAI)):
+            with self.subTest(provider):
+                if server_type is not None:
+                    server = server_type(reply="你好。")
+                    await server.start()
+                    self.addAsyncCleanup(server.stop)
+                    base = server.base_url.replace("://", "://family:hunter2-SECRET@")
+                asked = await self.run_cli(
+                    "--verbose",
+                    "ask",
+                    "你是谁",
+                    XIAOBRAIN_API_BASE=base,
+                    XIAOBRAIN_PROVIDER=provider,
+                )
+                self.assertEqual(asked.returncode, 0, asked.stderr)
+                written = asked.stdout + asked.stderr
+                self.assertNotIn("hunter2", written)
+                self.assertIn("://***@127.0.0.1", written)
+                self.assertIn("HTTP Request: POST", written)
+
+    async def test_an_unusable_admin_token_is_said_and_does_not_stop_anything(self):
+        shown = await self.run_cli("settings", XIAOBRAIN_ADMIN_TOKEN="off")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn(
+            "admin_token: (not usable, so the admin API is off)", shown.stdout
+        )
+        checked = await self.run_cli(
+            "settings", "--check", XIAOBRAIN_ADMIN_TOKEN="abc123"
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("Note: admin_token is shorter than 8 characters", checked.stderr)
+        # What `run` could not start with is an error, in one line.
+        for message, env in {
+            "Claude needs an API key": {
+                "XIAOBRAIN_API_KEY": "",
+                "ANTHROPIC_API_KEY": "",
+            },
+            "XIAOBRAIN_MI_TOKEN is not valid": {
+                "XIAOBRAIN_MI_TOKEN": "eyJkZXZpY2VJZCI6"
+            },
+        }.items():
+            with self.subTest(message):
+                checked = await self.run_cli("settings", "--check", **env)
+                self.assertEqual(checked.returncode, 1)
+                self.assertIn(message, checked.stderr)
+                self.assertEqual(len(checked.stderr.strip().splitlines()), 1)
+                # Without --check the same settings are only shown.
+                shown = await self.run_cli("settings", **env)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
 
     async def test_an_older_python_is_told_so(self):
         # Before any import that only a newer Python understands.

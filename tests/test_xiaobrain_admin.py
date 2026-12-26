@@ -398,6 +398,32 @@ class AuthTests(AdminCase):
         async with self.client.get("/") as response:
             self.assertEqual(response.status, 200)
 
+    async def test_a_word_or_a_short_token_does_not_open_the_api(self):
+        # `off` was meant as a switch, and five characters are guessed in a
+        # moment: with either the API stays off, also for the caller who
+        # sends exactly that text.
+        reasons = {
+            "off": "reads as a switch",
+            "FALSE": "reads as a switch",
+            "0": "reads as a switch",
+            "yes": "reads as a switch",
+            "abc12": "shorter than 8 characters",
+            "1234567": "shorter than 8 characters",
+        }
+        for configured, reason in reasons.items():
+            self.settings.admin_token = configured
+            for method, path in [("GET", "/api/status"), ("POST", "/api/ask")]:
+                for token in (None, configured, configured.lower(), TOKEN):
+                    with self.subTest(configured=configured, path=path, token=token):
+                        status, data = await self.call(method, path, token=token)
+                        self.assertEqual(status, 403)
+                        self.assertIn("The admin API is switched off", data["error"])
+                        self.assertIn(reason, data["error"])
+                        # The reason is public; what was configured is not.
+                        self.assertNotIn(repr(configured), data["error"])
+        async with self.client.get("/healthz") as response:
+            self.assertEqual(response.status, 200)
+
     async def test_api_is_refused_when_the_token_is_not_text(self):
         # What a YAML file makes of an unquoted `admin_token: 1234` or `off`.
         for configured in (1234, False, True, 0, None, ["a"]):

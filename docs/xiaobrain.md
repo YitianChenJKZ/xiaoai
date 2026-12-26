@@ -149,7 +149,8 @@ Everything is kept in `data_dir`:
 
 The admin page offers the same from a browser (upload, memory, log, and a box
 to ask by text). It is off until `admin_token` is set, to a random string of at
-least 8 characters (leave it empty to keep the page off). Open
+least 8 characters (leave it empty to keep the page off; a shorter one, or a
+word like `off`, keeps it off too, and the sign-in says why). Open
 `http://127.0.0.1:8080/` and enter the token.
 
 ## 3. Run it in the cloud
@@ -196,7 +197,8 @@ All settings are optional and listed in `xiaobrain.yaml.example`. Each can be
 given in a config file (`--config`), or as `XIAOBRAIN_<NAME>` in the
 environment; the environment wins over the file, and an empty variable counts
 as not set. A list setting in the environment is a JSON array or one item per
-line (`keywords` may also be separated by commas). In a YAML file a number
+line (`keywords` may also be separated by commas); a value that starts with `[`
+is always read as a JSON array. In a YAML file a number
 stays as it was typed (`mi_did: 0612` is the text `0612`). Put a value in
 quotes when it contains ` #`, which would start a comment; for a password, a
 key or a token the program refuses a `#` after the value instead of guessing.

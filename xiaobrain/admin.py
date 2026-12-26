@@ -197,6 +197,8 @@ def _configured_token(settings: Settings) -> str:
         raise ApiError(403, BAD_TOKEN)
     if not token.strip():
         raise ApiError(403, NO_TOKEN)
+    if problem := settings.admin_token_problem:
+        raise ApiError(403, f"The admin API is switched off: {problem}, and restart.")
     return token.strip()
 
 

@@ -9,14 +9,13 @@ import getpass
 import json
 import logging
 import os
+import re
 import signal
 import sys
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-
-from yarl import URL
 
 from xiaobrain.brain import Brain
 from xiaobrain.config import DEFAULT_NATIVE_PATTERNS, SECRET_SETTINGS, Settings
@@ -25,6 +24,8 @@ from xiaobrain.engine import Engine
 from xiaobrain.llm import LLMError, get_llm
 from xiaobrain.prompt import get_timezone
 from xiaobrain.store import DocumentTooLarge, Store, now_ms
+
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -120,9 +121,14 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
         get_llm(settings)  # raises without a key for this provider
         if secret := os.environ.get(TOKEN_ENV, "").strip():
             decode_token(secret)
+        if settings.admin_token_problem:
+            # Said, but no reason not to start: only the admin page is off.
+            print(f"Note: {settings.admin_token_problem}.", file=sys.stderr)
     for field in dataclasses.fields(settings):
         value = getattr(settings, field.name)
-        if field.name in SECRET_SETTINGS:
+        if field.name == "admin_token" and settings.admin_token_problem:
+            shown = "(not usable, so the admin API is off)"
+        elif field.name in SECRET_SETTINGS:
             shown = "(set)" if value else "(not set)"
         elif field.name == "api_base":
             shown = _without_password(value)
@@ -135,13 +141,24 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
         print(f"{field.name}: {shown}")
 
 
-def _without_password(address: str) -> str:
-    """A gateway address may carry a user name and a password."""
-    try:
-        url = URL(address)
-        return str(url.with_password("***")) if url.password else address
-    except ValueError:
-        return address
+#: A user name and password inside an address: https://user:password@host/.
+_USERINFO = re.compile(r"(?<=://)[^/\s@]+@")
+
+
+def _without_password(text: str) -> str:
+    """``text`` with the credentials inside any address in it left out."""
+    return _USERINFO.sub("***@", text)
+
+
+class _NoPasswords(logging.Formatter):
+    """Keeps an address's password out of the log.
+
+    With ``--verbose`` the HTTP client and the model SDKs log each request
+    with its address, and a gateway's address may carry a password.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _without_password(super().format(record))
 
 
 def open_store(settings: Settings) -> Store:
@@ -187,6 +204,10 @@ async def cmd_run(settings: Settings) -> None:
         if not settings.admin_token:
             logging.getLogger("xiaobrain").info(
                 "No admin_token set: the admin API is switched off."
+            )
+        elif settings.admin_token_problem:
+            logging.getLogger("xiaobrain").warning(
+                "The admin API is switched off: %s.", settings.admin_token_problem
             )
         await engine.run()
     finally:
@@ -462,19 +483,15 @@ def main(argv: list[str] | None = None) -> None:
     except (ValueError, OSError) as error:
         raise SystemExit(f"Settings problem: {error}")
     logging.basicConfig(
-        level=logging.DEBUG if settings.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        level=logging.DEBUG if settings.verbose else logging.INFO, format=LOG_FORMAT
     )
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(_NoPasswords(LOG_FORMAT))
     if not settings.verbose:
         # The client logs a traceback for every failed login; xiaobrain reports
         # those failures itself, with what to do about them.
         logging.getLogger("miservice").setLevel(logging.CRITICAL)
-    if (
-        not settings.verbose
-        or _without_password(settings.api_base) != settings.api_base
-    ):
-        # One line per HTTP request is too much for a service that polls, and
-        # each line carries the address, which here includes a password.
+        # One line per HTTP request is too much for a service that polls.
         for noisy in ("httpx", "httpx2", "httpcore", "httpcore2"):
             logging.getLogger(noisy).setLevel(logging.WARNING)
     command = options.command

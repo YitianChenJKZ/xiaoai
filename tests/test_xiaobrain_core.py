@@ -227,8 +227,6 @@ class SettingsTests(unittest.TestCase):
             # `default` leaves the effort to the provider; nothing is sent.
             self.assertEqual(typed.effort, "")
             mistakes = {
-                # Not the token "off": that would open the page to a guess.
-                "admin_token: off\n": "`admin_token`: 'off' reads as true or false",
                 "device_name: yes\n": "`device_name`: 'yes' reads as true or false",
                 "continuous: maybe\n": "`continuous`: expected true or false",
                 "continuous: 1\n": "`continuous`: expected true or false",
@@ -244,10 +242,6 @@ class SettingsTests(unittest.TestCase):
                 "? [a, b]\n: c\n": "cannot be read as settings",
                 "provider: [claude\n": "cannot be read as settings",
                 "- just\n- a list\n": "expected a mapping",
-                # A token nobody could have meant, or one that is guessed in a
-                # moment: there is no limit on wrong guesses.
-                "admin_token: 0\n": "admin_token '0' reads as a switch",
-                "admin_token: abc123\n": "admin_token must be at least 8 characters",
                 # YAML would read these as the password `Summer` and the token
                 # `K7`, and nothing afterwards shows what went missing.
                 "password: Summer #2024\n": "`password` has a # after its value",
@@ -339,23 +333,59 @@ class SettingsTests(unittest.TestCase):
             "XIAOBRAIN_MAX_TOKENS": ("many", "XIAOBRAIN_MAX_TOKENS: expected a number"),
             "XIAOBRAIN_NATIVE_PATTERNS": ('["a", 1]', "JSON array of strings"),
             "XIAOBRAIN_KEYWORDS": ('["oops', "not a valid JSON array"),
-            # The deployment examples give the token this way: a word meant as
-            # a switch must not become a token that anyone can guess.
-            "XIAOBRAIN_ADMIN_TOKEN": ("off", "reads as a switch"),
+            # A value that starts with a bracket is a JSON array and nothing
+            # else: a mistyped array taken for a pattern would be a character
+            # class that matches nearly everything said. The message says how
+            # to write a pattern that begins with a bracket.
+            "XIAOBRAIN_NATIVE_PATTERNS ": (
+                "[开关]灯\n^睡觉模式$",
+                r'read as a JSON array.*such as \["\[开关\]灯", "\^晚安\$"\]',
+            ),
+            "XIAOBRAIN_NATIVE_PATTERNS  ": ("['开灯', '关灯']", "read as a JSON array"),
+            "XIAOBRAIN_KEYWORDS ": ("[小爱]\n请问", "read as a JSON array"),
         }
         for name, (value, message) in problems.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
-                load(**{name: value})
-        for word in ("OFF", "false", "no", "0", "on", "yes", "1", "short"):
-            with self.subTest(word), self.assertRaises(ValueError):
-                load(XIAOBRAIN_ADMIN_TOKEN=word)
-        # A pattern may begin with a bracket; only `["` begins a JSON array.
-        lines = "[开关]灯\n^睡觉模式$"
-        self.assertEqual(
-            load(XIAOBRAIN_NATIVE_PATTERNS=lines).native_patterns,
-            ["[开关]灯", "^睡觉模式$"],
-        )
+                load(**{name.strip(): value})
         self.assertEqual(load(XIAOBRAIN_NATIVE_PATTERNS="[]").native_patterns, [])
+        in_json = load(XIAOBRAIN_NATIVE_PATTERNS='["[开关]灯", "^睡觉模式$"]')
+        self.assertEqual(in_json.native_patterns, ["[开关]灯", "^睡觉模式$"])
+        # A bracket further on is no array.
+        later = load(XIAOBRAIN_NATIVE_PATTERNS="^睡觉模式$\n[开关]灯")
+        self.assertEqual(later.native_patterns, ["^睡觉模式$", "[开关]灯"])
+
+    def test_a_token_that_cannot_protect_the_page_keeps_it_off(self):
+        # `off` written to switch the page off must not become the token
+        # "off", and a token that is guessed in a moment is none: wrong
+        # guesses are not slowed down. Neither is a reason for the speaker
+        # not to start, so the settings load and say what is wrong.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "xiaobrain.yaml"
+            for word in ("off", "OFF", "false", "no", "0", "on", "yes", "1", "true"):
+                sources = {
+                    "environment": lambda: Settings.load(
+                        env={"XIAOBRAIN_ADMIN_TOKEN": word}
+                    ),
+                    "file": lambda: Settings.load(path, env={}),
+                    "quoted in the file": lambda: Settings.load(path, env={}),
+                }
+                for source, load in sources.items():
+                    quote = '"' if source.startswith("quoted") else ""
+                    path.write_text(f"admin_token: {quote}{word}{quote}\n")
+                    with self.subTest(word=word, source=source):
+                        loaded = load()
+                        self.assertEqual(loaded.admin_token, word)
+                        self.assertIn("reads as a switch", loaded.admin_token_problem)
+                        # The message is shown to whoever opens the page.
+                        self.assertNotIn(repr(word), loaded.admin_token_problem)
+            for short in ("abc123", "1234567", "芝麻开门"):
+                with self.subTest(short):
+                    loaded = Settings.load(env={"XIAOBRAIN_ADMIN_TOKEN": short})
+                    self.assertIn("shorter than 8", loaded.admin_token_problem)
+            for fine in ("", "06120612", "s3cret-token", "  芝麻开门 ключ\n"):
+                with self.subTest(fine):
+                    loaded = Settings.load(env={"XIAOBRAIN_ADMIN_TOKEN": fine})
+                    self.assertEqual(loaded.admin_token_problem, "")
 
     def test_mistakes_are_named_at_start(self):
         mistakes = {

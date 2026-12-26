@@ -179,7 +179,10 @@ class ClaudeLLM(LLM):
                 response = await self.client.messages.create(**request)
             self.last_usage = _usage(response)
             reason = response.stop_reason
-            text = "".join(b.text for b in response.content if b.type == "text")
+            # The answer is the last text block (thinking and the mark of a
+            # fallback hand-over may come before it).
+            texts = [b.text for b in response.content if b.type == "text"]
+            text = texts[-1] if texts else ""
         except anthropic.AnthropicError as error:
             raise _translate(error) from error
         except NOT_THE_API as error:

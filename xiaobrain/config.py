@@ -266,18 +266,6 @@ class Settings:
                 raise ValueError(
                     f"{name} must be at least {least}, got {getattr(self, name)}"
                 )
-        token = self.admin_token
-        if token.lower() in _TRUE | _FALSE:
-            # `off` meant as a switch would otherwise be the token "off".
-            raise ValueError(
-                f"admin_token {token!r} reads as a switch, not as a token; leave "
-                "it empty to keep the admin page switched off"
-            )
-        if token and len(token) < MIN_ADMIN_TOKEN:
-            raise ValueError(
-                f"admin_token must be at least {MIN_ADMIN_TOKEN} characters long: "
-                "it is all that protects the admin page, and guesses are not slowed"
-            )
         key = self.api_key
         other = ""
         if key.startswith("sk-ant-"):
@@ -293,6 +281,31 @@ class Settings:
                 f"api_key is a key for {other}, but provider is "
                 f"{self.provider!r}; set the matching key or remove `api_key`"
             )
+
+    @property
+    def admin_token_problem(self) -> str:
+        """Why ``admin_token`` cannot be used as one, or an empty string.
+
+        Not an error at start: a slip here must not take the speaker off line.
+        The admin API simply stays off and says why.
+        """
+        token = self.admin_token
+        if not isinstance(token, str) or not token.strip():
+            return ""
+        if token.strip().lower() in _TRUE | _FALSE:
+            # `off` meant as a switch would otherwise be the token "off".
+            return (
+                "admin_token is a word that reads as a switch (such as `off`), "
+                "not a token. Leave it empty to keep the admin page off, or set "
+                "a long random string"
+            )
+        if len(token.strip()) < MIN_ADMIN_TOKEN:
+            return (
+                f"admin_token is shorter than {MIN_ADMIN_TOKEN} characters. It is "
+                "all that protects the admin page, and wrong guesses are not "
+                "slowed down, so set a long random string"
+            )
+        return ""
 
     @property
     def data_path(self) -> Path:
@@ -360,6 +373,13 @@ class Settings:
             value = data[key]
             if value is None or value == "":
                 continue  # a key left empty in the file means "not set here"
+            if key == "admin_token" and isinstance(written[key], str):
+                # Always the text that was typed, also for `off` or `0`: what
+                # cannot serve as a token keeps the admin page off and says so
+                # (`admin_token_problem`), as the same word in the environment
+                # does. It never stops the speaker from starting.
+                values[key] = written[key]
+                continue
             where = f"{path}: `{key}`"
             values[key] = _from_file(where, str(types[key]), value, written[key])
         return values
@@ -422,8 +442,7 @@ def _from_file(where: str, kind: str, value: Any, written: Any) -> Any:
     if text is not None:
         return text
     if isinstance(value, bool):
-        # Not taken as text: `admin_token: off` written to switch the page off
-        # would otherwise protect it with the token "off".
+        # Not guessed: `device_name: yes` is more likely a slip than a name.
         raise ValueError(
             f"{where}: {written!r} reads as true or false; put it in quotes if "
             "it is meant as text, or leave the setting out"
@@ -481,13 +500,17 @@ def _coerce_list(name: str, variable: str, raw: str) -> list[str]:
     also be given as a comma-separated line.
     """
     text = raw.strip()
-    # A JSON array starts with `["` (or is `[]`). A regular expression may
-    # start with a bracket too, as in `[开关]灯`, and is then a line like others.
-    if re.match(r'\[\s*["\]]', text):
+    if text.startswith("["):
+        # Always a JSON array, never guessed: a mistyped array taken for one
+        # item per line would be accepted without a word.
         try:
             items = json.loads(text)
         except json.JSONDecodeError as error:
-            raise ValueError(f"{variable}: not a valid JSON array ({error})") from None
+            raise ValueError(
+                f"{variable}: a value that starts with `[` is read as a JSON "
+                f"array, and this is not a valid JSON array ({error}). Put every "
+                'item in quotes inside one array, such as ["[开关]灯", "^晚安$"]'
+            ) from None
         if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
             raise ValueError(f"{variable}: expected a JSON array of strings")
         return items

@@ -46,7 +46,8 @@ keywords: ["请问", "请", "帮我"]
 # native_patterns:          # regular expressions for commands left to the built-in assistant.
 #                           # Default: built-in patterns for devices, music, alarms and weather.
 #                           # A list given here replaces all of them (an empty list: none).
-#                           # As XIAOBRAIN_NATIVE_PATTERNS: a JSON array, or one pattern per line.
+#                           # As XIAOBRAIN_NATIVE_PATTERNS: a JSON array, or one pattern per line
+#                           # (a value that starts with [ is always read as a JSON array).
 
 # --- memory and context ---
 data_dir: ./xiaobrain-data
@@ -60,6 +61,7 @@ document_token_budget: 150000
 # --- admin page ---
 admin_host: 127.0.0.1
 admin_port: 8080
-# A long random string (at least 8 characters) enables the admin page:
+# A long random string (at least 8 characters) enables the admin page.
+# Anything shorter, or a word like off, keeps it switched off.
 # admin_token:
 # verbose: false

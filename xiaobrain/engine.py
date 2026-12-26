@@ -360,10 +360,12 @@ class Engine:
                 await self.speaker.interrupt()
             except Exception as error:
                 log.debug("Could not silence the speaker: %s", error)
-            if ours.is_set() or time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 return
             with suppress(TimeoutError):
                 await asyncio.wait_for(ours.wait(), 0.5)
+            if ours.is_set():
+                return  # without one more attempt: our own voice comes next
 
     async def _quiet(
         self, mute: asyncio.Task[None] | None, ours: asyncio.Event
