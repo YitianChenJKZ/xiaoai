@@ -235,6 +235,8 @@ class KeepingTokenStore(MiTokenStore):
         #: Service tokens refused once since they last worked. One refusal
         #: may be an odd answer; the second makes a token dead.
         self.doubted: dict[str, list] = {}
+        #: The service token that Xiaomi last accepted, by service.
+        self.accepted: dict[str, Any] = {}
 
     async def load_token(self) -> dict | None:
         if self.kept is not None:
@@ -284,12 +286,17 @@ class KeepingTokenStore(MiTokenStore):
             return
         seen = self.dead.setdefault(service, [])
         value = _as_saved(value)
+        if self.accepted.get(service) == value:
+            del self.accepted[service]
         if value not in seen:
             seen.append(value)
             del seen[:-8]
 
     def is_dead(self, service: str, value: Any) -> bool:
         return _as_saved(value) in self.dead.get(service, ())
+
+    def works(self, service: str, value: Any) -> bool:
+        return value is not None and self.accepted.get(service) == _as_saved(value)
 
     def refused(self, service: str, value: Any, final: bool = False) -> bool:
         """Xiaomi refused this service token. Whether it is dead now: after
@@ -311,6 +318,7 @@ class KeepingTokenStore(MiTokenStore):
     def proven(self, service: str, value: Any) -> None:
         """This service token has just worked: nothing is held against it."""
         saved = _as_saved(value)
+        self.accepted[service] = saved
         for marked in (self.doubted, self.dead):
             if saved in marked.get(service, ()):
                 marked[service].remove(saved)
@@ -465,7 +473,7 @@ class MiAccount(miservice.MiAccount):
             return False  # the file has not been touched since the last look
         found = await store.on_disk()
         store.looked_at = status
-        if not _is_login(found) or found == store.disk:
+        if not _is_login(found) or (found == store.disk and store.kept is None):
             return False  # gone, half-copied, not a login, or our own
         given, held = held, held or self.held
         if not held:
@@ -487,12 +495,13 @@ class MiAccount(miservice.MiAccount):
                 if service in PASS_TOKEN_KEYS or not same_user:
                     continue
                 ours = held.get(service)
-                if ours is None or not store.is_dead(service, theirs):
+                if not store.is_dead(service, theirs) or not store.works(service, ours):
                     # The file is trusted: a login renewed at home comes with
                     # fresh service tokens. Only a token Xiaomi has rejected
-                    # does not replace one that is held; where nothing is
-                    # held there is nothing to lose, and such a token gets
-                    # another try when a person puts it there again.
+                    # does not replace one that works. One that is held and
+                    # has not worked may be the wrong file's, and the refusal
+                    # an odd answer: then a person who puts the right file
+                    # there again gets another try with it.
                     token[service] = theirs
         store.disk = _as_saved(found)
         if news:
@@ -528,11 +537,9 @@ class MiAccount(miservice.MiAccount):
 
     def token_worked(self, service: str, service_token: str) -> None:
         """A request outside the upstream client (the poll) was answered."""
-        store = self.token_store
-        if store.doubted or store.dead:
-            held = (self.held or {}).get(service)
-            if held is not None and held[1] == service_token:
-                store.proven(service, held)
+        held = (self.held or {}).get(service)
+        if held is not None and held[1] == service_token:
+            self.token_store.proven(service, held)
 
     async def refresh(self) -> bool:
         """`take_new_file` for callers that are not inside a request."""
@@ -564,15 +571,20 @@ class MiAccount(miservice.MiAccount):
                 answer = await super().mi_request(sid, url, data, headers, relogin)
             finally:
                 store.rejected = None
-            if (store.doubted or store.dead) and self.token:
-                store.proven(sid, self.token.get(sid))
+            if self.token and sid in self.token:
+                store.proven(sid, self.token[sid])
             return answer
 
-    async def login(self, sid, fresh=False):
+    async def login(self, sid, fresh=False, instead_of=None):
         """Log in for ``sid``. ``fresh`` asks Xiaomi even when a token file that
         has just been taken up already holds a token for it."""
         async with self._exclusive():
             taken = await self.take_new_file()
+            if instead_of is not None:
+                # Replaced while this call waited for the account.
+                held = (self.held or {}).get(sid)
+                if held is not None and held[1] != instead_of[1]:
+                    return True
             if self.needs_person:
                 # Asking again would only add a failed login, or another
                 # verification text message, to the account.
@@ -598,6 +610,11 @@ class MiAccount(miservice.MiAccount):
             if succeeded:
                 self._refused.clear()
                 return True
+            # Upstream quotes Xiaomi's whole answer when a field is missing,
+            # and that answer holds the passToken.
+            reason = str(self._login_error or "")
+            if reason.startswith("Login response missing"):
+                self._login_error = reason.partition(": {")[0]
             if await self.take_new_file(before):
                 # A new file arrived while Xiaomi was being asked; it stays.
                 return sid in (self.token or {})
@@ -1087,6 +1104,12 @@ class XiaomiSpeaker(Speaker):
             # The refusal was for a token that has been replaced since: poll
             # again with the one that is held now.
             return
+        if (
+            rejected
+            and refused is None
+            and not (self.account.held or {}).get("micoapi")
+        ):
+            refused = ("", None)  # nothing was held: any token is news
         self._failures += 1
         self._refusals += rejected
         self.last_error = str(error) or type(error).__name__
@@ -1112,7 +1135,7 @@ class XiaomiSpeaker(Speaker):
             or self._failures % RENEW_EVERY == 0
         ):
             self._renew_tried = True
-            if await self._renew():
+            if await self._renew(refused):
                 return  # poll again right away with the new token
             if self.account.unreachable:
                 # The renewal never got an answer, which says nothing about the
@@ -1133,12 +1156,14 @@ class XiaomiSpeaker(Speaker):
             return
         await asyncio.sleep(min(15.0, 2.0 ** min(self._failures, 4)) * self.backoff)
 
-    async def _renew(self) -> bool:
-        """Get a fresh service token. A failure leaves the current one in place."""
+    async def _renew(self, refused: Any = None) -> bool:
+        """Get a fresh service token in place of ``refused``. A failure leaves
+        the current one in place."""
         try:
             # Bounded, because the account is locked meanwhile and speaking,
             # muting and wake-up all wait for it.
-            return bool(await asyncio.wait_for(self.account.login("micoapi"), 30.0))
+            login = self.account.login("micoapi", instead_of=refused)
+            return bool(await asyncio.wait_for(login, 30.0))
         except TimeoutError:
             self.account.unreachable = "no answer within 30 seconds"
             log.warning("Renewing the Xiaomi login failed: no answer from Xiaomi")

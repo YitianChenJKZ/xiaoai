@@ -859,6 +859,72 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(host_token.read_text()), json.loads(good))
         self.assertEqual(self.cloud.login_requests, requests)
 
+    def odd_401(self) -> None:
+        """The next request to the speaker is refused, for no good reason."""
+        key = ("POST", "api2.mina.mi.com", "/remote/ubus")
+        real, odd = self.cloud._routes[key], [web.HTTPUnauthorized(text="no")]
+
+        async def once(request):
+            if odd:
+                raise odd.pop()
+            return await real(request)
+
+        self.cloud._routes[key] = once
+
+    async def test_the_right_file_wins_over_a_wrong_one_after_an_odd_refusal(self):
+        # One odd 401 marks the good token as rejected. Then an older export
+        # is copied by mistake, and the right file after it: its token must
+        # not lose against the useless one that is held now, nor be written
+        # over in the owner's file.
+        host, host_token, good, older = await self.working_host_that_cannot_renew()
+        self.odd_401()
+        self.assertFalse(await self.speaks(host, "第一句"))
+        host_token.write_text(older)
+        await host.until(
+            lambda: "xiaobrain login" in host.speaker.last_error, "the hint"
+        )
+        host_token.write_text(good)
+        await host.until(lambda: not host.speaker.last_error, "hearing again", 8.0)
+        self.assertTrue(await self.speaks(host, "第二句"))
+        self.assertEqual(json.loads(host_token.read_text()), json.loads(good))
+
+    async def test_the_same_file_put_back_after_it_was_gone_is_used(self):
+        host, host_token, good, _ = await self.working_host_that_cannot_renew()
+        for gone in (None, good[: len(good) // 2]):
+            with self.subTest(gone=gone and "half"):
+                host_token.unlink()
+                if gone:
+                    host_token.write_text(gone)
+                self.odd_401()
+                self.assertFalse(await self.speaks(host, "第一句"))
+                # What is there now is not ours to write.
+                self.assertEqual(
+                    host_token.read_text() if host_token.exists() else None, gone
+                )
+                host_token.write_text(good)
+                self.assertTrue(await self.speaks(host, "第二句"))
+                await host.until(lambda: not host.speaker.last_error, "hearing", 8.0)
+
+    async def test_a_renewal_that_waited_for_the_account_looks_again(self):
+        # The poll was refused and waits for a request that is under way.
+        # That request takes up the owner's new file: nothing is left to renew.
+        host, _, _, _ = await self.working_host_that_cannot_renew()
+        account, requests = host.speaker.account, self.cloud.login_requests
+        self.assertTrue(await account.login("micoapi", instead_of=("", "older")))
+        self.assertEqual(self.cloud.login_requests, requests)
+        self.assertEqual(account.needs_person, "")
+
+    async def test_an_incomplete_login_answer_does_not_show_the_pass_token(self):
+        async def incomplete(uri, data=None):
+            return {"code": 0, "userId": 1, "passToken": "V1:Secret", "nonce": 1}
+
+        host, _, _, _ = await self.working_host_that_cannot_renew()
+        with patch.object(host.speaker.account, "_serviceLogin", incomplete):
+            self.assertFalse(await host.speaker.account.login("micoapi", fresh=True))
+        reason = host.speaker._login_help(Exception("x"))
+        self.assertIn("missing 'location'", reason)
+        self.assertNotIn("Secret", reason)
+
     async def speaks(self, host, text: str) -> bool:
         try:
             return await host.speaker.say(text)
