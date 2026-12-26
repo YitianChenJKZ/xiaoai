@@ -4,8 +4,8 @@ model APIs. Opt-in, because it takes minutes and its timing is random:
     XIAOBRAIN_SOAK=1 pdm run python -m unittest discover -s tests -p 'test_xiaobrain_soak.py'
 
 Each evening is a seeded sequence of questions, talk-overs, device commands,
-refusals, model errors, replies with nothing to say, expired tokens and network
-blips. After every step and at the end the things that must always hold are
+refusals, model errors, replies with nothing to say, things the speaker plays by
+itself, expired tokens and network blips. After every step and at the end the things that must always hold are
 checked. ``XIAOBRAIN_SOAK_SEEDS`` and ``XIAOBRAIN_SOAK_STEPS`` set its length.
 """
 
@@ -37,6 +37,17 @@ QUESTIONS = [
     "what is the capital of France",
 ]
 COMMANDS = ["打开客厅的灯", "下一首", "今天天气怎么样", "音量调到五十", "暂停"]
+#: Wording no pattern knows, for which the built-in assistant starts to play
+#: something: a bare title, or words that follow a song as well as a joke.
+PLAYS = [
+    "小猪佩奇第三季",
+    "晴天",
+    "周杰伦",
+    "来点好听的",
+    "再来一个",
+    "换一个",
+    "下一个",
+]
 ANSWERS = [
     "好的。",
     "今天是星期五。祝你周末愉快！",
@@ -48,6 +59,7 @@ ACTIONS = {
     "ask": 15,
     "talk over": 3,
     "command": 3,
+    "play": 3,
     "expire tokens": 1,
     "network blip": 1,
     "idle": 2,
@@ -132,6 +144,23 @@ class Evenings(unittest.IsolatedAsyncioTestCase):
                     await home.say_to_speaker(rng.choice(QUESTIONS))
                 elif action == "command":
                     await home.say_to_speaker(rng.choice(COMMANDS))
+                elif action == "play":
+                    # Right after an answer this is a follow-up for the model;
+                    # otherwise what the speaker plays must be left alone.
+                    said, events = rng.choice(PLAYS), len(cloud.events)
+                    if rng.random() < 0.6:
+                        home.engine._follow_up_until = 0.0  # a while later
+                    await home.say_to_speaker(said, "好的", plays=True)
+                    logged = home.store.recent_utterances(5)
+                    route = [u["route"] for u in logged if u["query"] == said][-1]
+                    acted = {kind for kind, _ in cloud.events[events:]}
+                    if route == "native" and acted & {"pause", "tts"}:
+                        problems.append(
+                            f"step {step}: {said!r} was left to the "
+                            f"speaker and still {sorted(acted)}"
+                        )
+                    if route == "ignore":
+                        problems.append(f"step {step}: {said!r} was ignored")
                 elif action == "expire tokens":
                     cloud.expire_service_tokens()
                 elif action == "network blip":
