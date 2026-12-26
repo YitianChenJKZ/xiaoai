@@ -92,6 +92,9 @@ SPEAK_TIMEOUT = 8.0
 #: history is read this often, to cut the built-in answer off sooner.
 FOLLOW_UP_LIKELY = 20.0
 FOLLOW_UP_POLL = 0.2
+#: A look at the history takes a fraction of a second. One that hangs (seen
+#: twice in a row from a server in Singapore) must not leave us deaf for long.
+POLL_TIMEOUT = 6.0
 #: During a long run of failed polls, try a renewal every this many failures.
 RENEW_EVERY = 20
 #: Models that ignore the cloud text-to-speech call and need the MIoT action.
@@ -1085,7 +1088,7 @@ class XiaomiSpeaker(Speaker):
     ) -> list[dict[str, Any]]:
         try:
             async with self.session.get(
-                url, cookies=cookies, timeout=ClientTimeout(total=15)
+                url, cookies=cookies, timeout=ClientTimeout(total=POLL_TIMEOUT)
             ) as response:
                 if response.status in (401, 403):
                     raise LoginRejected(
@@ -1103,7 +1106,9 @@ class XiaomiSpeaker(Speaker):
                         "conversation API did not answer with JSON"
                     ) from error
         except TimeoutError as error:
-            raise SpeakerError("conversation API did not answer in 15 s") from error
+            raise SpeakerError(
+                f"conversation API did not answer in {POLL_TIMEOUT:g} s"
+            ) from error
         if not isinstance(payload, dict) or payload.get("code") != 0:
             refusal = f"conversation API refused the request: {payload}"
             if isinstance(payload, dict) and payload.get("code") in (401, 403):
