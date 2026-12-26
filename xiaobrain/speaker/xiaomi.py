@@ -828,6 +828,10 @@ class XiaomiSpeaker(Speaker):
         self._volume: int | None = None
         #: Scales the waits while the speaker talks; tests set it near zero.
         self.pace = 1.0
+        #: Whether to check that what was to be said was really played.
+        self.watch = True
+        #: Whether this speaker was ever seen to report that it is playing.
+        self._tells = False
         self.last_error = ""
         self.last_poll_ms = 0
         self.heard = 0
@@ -1230,21 +1234,60 @@ class XiaomiSpeaker(Speaker):
             # A link, marks, dots or an emoji: nothing a voice can say.
             return False
         await self.unhush()
-        began = time.monotonic()
-        if self._tts_by_command:
-            await self._action(self._actions[0], [text])
-        else:
-            await self._speak(text)
-        # There is no "finished speaking" signal: wait the estimated time, then
-        # until the speaker reports it is idle. (The call itself can take
-        # seconds in which it already speaks.)
-        spent = time.monotonic() - began if self.pace == 1.0 else 0.0
-        await asyncio.sleep(max(1.0, speech_seconds(text) - spent) * self.pace)
-        for _ in range(60):
-            if not await self.is_playing():
-                break
-            await asyncio.sleep(0.3 * self.pace)
-        return True
+        expected = speech_seconds(text) * self.pace
+        for attempt in range(2):
+            began = time.monotonic()
+            if self._tts_by_command:
+                await self._action(self._actions[0], [text])
+            else:
+                await self._speak(text)
+            if not self.watch:
+                await asyncio.sleep(expected)
+                while await self.is_playing():
+                    await asyncio.sleep(0.3 * self.pace)
+                return True
+            played = await self._followed(began, expected)
+            if played is None or played >= min(expected * 0.35, 8.0 * self.pace):
+                return True
+            log.warning(
+                "The speaker played %.1f s of an answer of about %.0f s%s",
+                played / self.pace,
+                expected / self.pace,
+                "; saying it once more" if attempt == 0 else "",
+            )
+        raise SpeakerError(
+            "The speaker accepted the answer twice but did not read it out. "
+            f"Xiaomi may have refused the text. It began: {text[:60]!r}"
+        )
+
+    async def _followed(self, began: float, expected: float) -> float | None:
+        """Wait until the speaker has finished; how long it talked, or None
+        when it does not tell.
+
+        A text-to-speech call that is accepted is not always heard: the
+        built-in answer can go on in its place, or the text is dropped.
+        """
+        started = None
+        idle = 0
+        while True:
+            playing = await self._playing_now()
+            now = time.monotonic()
+            if playing:
+                started, idle = started or now, 0
+            elif playing is False:
+                idle += 1
+            if started is None:
+                if not self._tells:
+                    # It may never report that it talks: go by the estimate.
+                    if now - began >= expected:
+                        return None
+                elif now - began >= 5.0 * self.pace:
+                    return 0.0
+            elif idle >= 2:  # one alone may be the gap between two sentences
+                return now - started
+            if now - began >= expected * 2 + 15.0 * self.pace:
+                return None
+            await asyncio.sleep(0.5 * self.pace)
 
     async def _speak(self, text: str) -> None:
         """The cloud text-to-speech call, once more when there was no answer.
@@ -1276,13 +1319,19 @@ class XiaomiSpeaker(Speaker):
             "The speaker does not answer Xiaomi's cloud; is its Wi-Fi all right?"
         )
 
-    async def is_playing(self) -> bool:
+    async def _playing_now(self) -> bool | None:
+        """None when the speaker could not be asked."""
         try:
             status = await self.mina.player_get_status(self.device_id)
         except Exception as error:
             log.debug("Could not read the playback status: %s", error)
-            return False
-        return (status or {}).get("status") == 1
+            return None
+        playing = (status or {}).get("status") == 1
+        self._tells = self._tells or playing
+        return playing
+
+    async def is_playing(self) -> bool:
+        return bool(await self._playing_now())
 
     async def interrupt(self) -> None:
         # Without asking first whether it is playing: from a host far from

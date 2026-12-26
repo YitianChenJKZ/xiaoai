@@ -145,6 +145,7 @@ class Household:
         self.speaker = XiaomiSpeaker(self.settings, session=session)
         self.speaker.backoff = 0.01
         self.speaker.pace = 0.01
+        self.speaker.watch = False
         self.engine = Engine(self.settings, self.store, self.brain, self.speaker)
         self.task: asyncio.Task | None = None
         self.closed = False
@@ -1363,6 +1364,7 @@ class RunCommand(unittest.IsolatedAsyncioTestCase):
         def speaker(settings):
             speaker = XiaomiSpeaker(settings, session=cloud.session())
             speaker.pace = 0.01
+            speaker.watch = False
             return speaker
 
         # Patched for the whole test: the task calls it after this line returns.
@@ -1477,6 +1479,7 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
                 otp_callback=typed if interactive else None,
             )
             speaker.pace = 0.01
+            speaker.watch = False
             return speaker
 
         patcher = patch("xiaobrain.cli.make_speaker", speaker)
@@ -1758,6 +1761,7 @@ class SpeakingOnARealSpeaker(unittest.IsolatedAsyncioTestCase):
         )
         self.speaker = XiaomiSpeaker(settings, session=self.cloud.session())
         self.speaker.pace = 0.001
+        self.speaker.watch = False
         await self.speaker.start()
         self.real = self.speaker.mina.text_to_speech
 
@@ -1815,6 +1819,56 @@ class SpeakingOnARealSpeaker(unittest.IsolatedAsyncioTestCase):
         await speaker.hush()
         await speaker.unhush()
         self.assertEqual(box.volume, 30)
+
+    def watched(self) -> None:
+        """Follow the voice as in a real deployment, twenty times as fast."""
+        self.speaker.watch, self.speaker.pace = True, 0.05
+        self.cloud.seconds_per_char = 0.05 / 4.5
+
+    LONG = "天空是蓝色的，因为空气把阳光里的蓝光散射到四面八方，我们抬头就看见它。" * 2
+
+    async def test_an_answer_that_was_not_played_is_said_again(self):
+        # Seen on a real speaker: Claude's answer was in the log, and the
+        # household had heard only the built-in assistant.
+        self.watched()
+        box = self.cloud.speakers[0]
+        await self.speaker.say(self.LONG)  # it tells when it is playing
+        self.assertEqual(len(self.cloud.spoken), 1)
+        real, calls = self.real, []
+
+        async def cut_short(device_id, text):
+            calls.append(text)
+            done = await real(device_id, text)
+            if len(calls) == 1:
+                asyncio.get_running_loop().call_later(0.03, box.stop)
+            return done
+
+        self.speaker.mina.text_to_speech = cut_short
+        with self.assertLogs("xiaobrain.speaker", "WARNING") as logged:
+            self.assertTrue(await self.speaker.say(self.LONG))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("saying it once more", logged.output[0])
+
+    async def test_an_answer_that_is_never_played_is_not_taken_for_heard(self):
+        self.watched()
+        await self.speaker.say(self.LONG)
+        calls = []
+
+        async def dropped(device_id, text):
+            calls.append(text)
+            return True
+
+        self.speaker.mina.text_to_speech = dropped
+        with self.assertLogs("xiaobrain.speaker", "WARNING"):
+            with self.assertRaisesRegex(SpeakerError, "did not read it out"):
+                await self.speaker.say(self.LONG)
+        self.assertEqual(len(calls), 2)
+
+    async def test_a_speaker_that_does_not_tell_is_not_asked_twice(self):
+        self.watched()
+        self.cloud.seconds_per_char = 0.0  # it never reports that it talks
+        await self.speaker.say(self.LONG)
+        self.assertEqual(len(self.cloud.spoken), 1)
 
     async def test_a_speaker_that_never_answers_is_said_in_one_line(self):
         self.answers("lost", "lost", "lost")
@@ -2092,6 +2146,7 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         )
         speaker = XiaomiSpeaker(settings, session=self.cloud.session())
         speaker.pace = 0.05
+        speaker.watch = False
         lines: list[str] = []
 
         said = iter(person if isinstance(person, list) else [person, None])

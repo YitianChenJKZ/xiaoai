@@ -362,6 +362,7 @@ class LoginHistories(unittest.IsolatedAsyncioTestCase):
         headers = {"X-Who": "host"} | ({"X-Network": network} if network else {})
         host = XiaomiSpeaker(settings, session=cloud.session(headers=headers))
         host.pace = host.backoff = 0.0
+        host.watch = False
         await host.start()
 
         async def hears(text: str = "") -> bool:
