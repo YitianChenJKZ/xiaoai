@@ -48,7 +48,9 @@ somewhere, and a cloud host means it is not a box in your home.
   something for it (a bare title, "再来一个" while music plays), xiaobrain
   leaves that alone as well, unless it was a question, a request to tell or
   explain something ("讲个故事" is answered by the model), or said within a
-  minute of the model's own answer ("再来一个" after its joke).
+  minute of the model's own answer ("再来一个" after its joke). The log says so
+  (`-> native (the speaker has started to play something for it)`); if that
+  line shows up for plain questions on your speaker, set `native_actions: false`.
 - Talking over an answer stops it. The log records how much was actually spoken.
 - When the model cannot answer (no credit, network trouble, a declined
   question, no reply within `reply_timeout`), the speaker says so briefly
@@ -228,6 +230,7 @@ The ones that matter most:
 | `persona` | extra instructions, such as who lives in the home | |
 | `mode` | `all`, or `keyword` to answer only after one of `keywords` | `all` |
 | `native_patterns` | regular expressions for commands left to the speaker | device, media, alarm, weather phrases |
+| `native_actions` | leave wording that no pattern knows to the speaker when it has started to play something for it | `true` |
 | `continuous` | re-open the microphone after each answer | `true` |
 | `session_idle_minutes` | a pause this long ends a conversation | `10` |
 | `reply_timeout` | seconds to wait for the first words of a reply | `30` |

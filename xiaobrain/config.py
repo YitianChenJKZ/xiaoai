@@ -217,6 +217,9 @@ class Settings:
     continuous: bool = True
     #: Stop the speaker's own answer as soon as the model takes the question.
     mute_native: bool = True
+    #: Leave wording that no pattern knows to the built-in assistant when the
+    #: history shows that it started to play something for it.
+    native_actions: bool = True
 
     # --- memory and context ---------------------------------------------
     data_dir: str = "./xiaobrain-data"

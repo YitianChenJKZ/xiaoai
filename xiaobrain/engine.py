@@ -169,9 +169,11 @@ class Engine:
     async def handle(self, utterance: Utterance) -> None:
         async with self._handling:
             route, query = self.route(utterance.text)
+            why = ""
             if (
                 route == ROUTE_MODEL
                 and utterance.native_action
+                and self.settings.native_actions
                 and not self._asked.search(query)
                 and not self._in_conversation()
             ):
@@ -184,6 +186,7 @@ class Engine:
                 # after the model's own answer: "再来一个" after its joke is
                 # for the model, even if the speaker took it for a song.
                 route = ROUTE_NATIVE
+                why = " (the speaker has started to play something for it)"
             self.store.log_utterance(
                 utterance.ts_ms,
                 utterance.text,
@@ -191,7 +194,7 @@ class Engine:
                 route,
                 utterance.raw,
             )
-            log.info("Heard %r -> %s", utterance.text, route)
+            log.info("Heard %r -> %s%s", utterance.text, route, why)
             if route == ROUTE_IGNORE:
                 return
             # Anything a person says ends the answer in progress.

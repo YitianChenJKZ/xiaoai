@@ -1191,6 +1191,21 @@ class EngineTests(Base):
         await asyncio.sleep(0.05)
         self.assertEqual(await routed("换一个"), ROUTE_MODEL)
 
+    async def test_the_signal_can_be_switched_off(self):
+        # It rests on how the history records what the speaker did, which has
+        # not been seen on every model of speaker.
+        engine, speaker, llm, store = self.engine(continuous=False)
+        with self.assertLogs("xiaobrain.engine", "INFO") as logged:
+            await engine.handle(Utterance("晴天", now_ms(), "好的", native_action=True))
+        self.assertIn("-> native (the speaker has started to play", logged.output[0])
+        engine.settings.native_actions = False
+        await engine.handle(Utterance("晴天", now_ms(), "好的", native_action=True))
+        await engine.idle()
+        self.assertEqual(
+            [u["route"] for u in store.recent_utterances(2)],
+            [ROUTE_NATIVE, ROUTE_MODEL],
+        )
+
     async def test_two_questions_in_one_look_are_both_part_of_the_conversation(self):
         # After a slow poll two utterances arrive together. The first answer
         # is cancelled at once, but its question was asked: it goes along with
