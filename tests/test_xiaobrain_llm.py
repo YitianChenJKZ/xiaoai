@@ -1182,5 +1182,22 @@ class FakeWireFormatTests(OfflineCase):
                     openai.types.ErrorObject.model_validate(error["error"], strict=True)
 
 
+class BadAddress(unittest.TestCase):
+    """An address only the HTTP library finds fault with ends in one line."""
+
+    def test_it_is_said_without_repeating_the_address(self):
+        for provider, name in (("claude", "ANTHROPIC"), ("openai", "OPENAI")):
+            for env, base in (
+                ({}, "https://192.168.1.300:8080/v1"),
+                ({f"{name}_BASE_URL": "https://bob:Pa/ss@gw.example/v1"}, ""),
+            ):
+                settings = Settings(provider=provider, api_key="k", api_base=base)
+                with self.subTest(provider, env=env), mock.patch.dict(os.environ, env):
+                    with self.assertRaises(LLMError) as caught:
+                        get_llm(settings)
+                    self.assertIn("api_base", str(caught.exception))
+                    self.assertNotIn("Pa", str(caught.exception).split("proxy")[0])
+
+
 if __name__ == "__main__":
     unittest.main()

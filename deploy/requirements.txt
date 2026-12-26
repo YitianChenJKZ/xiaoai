@@ -7,6 +7,7 @@ pyyaml>=6.0.3
 anthropic>=2.25.0
 openai>=3.76.1
 pydantic>=2
+httpx2>=2.16.0
 yarl
 pypdf[crypto]>=7.4.2
 tzdata

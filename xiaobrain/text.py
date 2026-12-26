@@ -87,7 +87,8 @@ def _numbers_an_item(buffer: str, index: int) -> bool:
     short = (token.isdigit() and len(token) <= 2) or (
         len(token) == 1 and token.isalpha()
     )
-    if not short or _word_char(buffer[start - 1]) or buffer[start - 1] in ".,":
+    before = buffer[start - 1] if start else ""
+    if not short or _word_char(before) or (before and before in ".,"):
         return False  # a longer number or word, or the end of "3.14"
     lead = buffer[:start].rstrip(" \t")[-1:]
     # After a clause mark or Chinese text it numbers what follows.
@@ -174,9 +175,9 @@ def for_speech(text: str) -> str:
     text = _HEADING.sub("", text)
     text = _QUOTE.sub("", text)
     text = _LIST_MARK.sub("", text)
+    text = _BOLD.sub(r"\2", text)
     text = _NUMBERED.sub(r"\1，", text)
     text = _NUMBERED_INLINE.sub(r"\1，", text)
-    text = _BOLD.sub(r"\2", text)
     text = _EMPHASIS.sub(r"\1", text)
     text = _STRIKE.sub(r"\1", text)
     text = _CODE.sub(r"\1", text)

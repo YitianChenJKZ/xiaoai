@@ -148,7 +148,7 @@ def cmd_settings(settings: Settings, check: bool = False) -> None:
 #: a line of text an address ends at a space; a setting is one address and its
 #: password may hold spaces as well.
 _USERINFO = re.compile(r"(?<=://)[^/?#\s]*@")
-_USERINFO_OF_ONE = re.compile(r"(?<=://)[^/?#]*@")
+_USERINFO_OF_ONE = re.compile(r"(?<=://).*@", re.S)
 
 
 def _without_password(text: str, one_address: bool = False) -> str:

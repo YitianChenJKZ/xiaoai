@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, AsyncIterator
 
+import httpx2
 import openai
 import pydantic
 
@@ -64,6 +65,12 @@ class OpenAILLM(LLM):
         # OPENAI_BASE_URL itself.
         try:
             self.client = openai.AsyncOpenAI(**options)
+        except httpx2.InvalidURL:
+            # Not chained and not repeated: it may quote part of a password.
+            raise LLMError(
+                "The model client cannot use an address it was given. Check "
+                "`api_base`, OPENAI_BASE_URL and the proxy variables (HTTPS_PROXY, ALL_PROXY)."
+            ) from None
         except openai.OpenAIError as error:
             # Unlike Anthropic's, this SDK will not build a client without a key.
             raise LLMError(

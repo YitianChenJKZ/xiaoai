@@ -6,6 +6,7 @@ import logging
 from typing import Any, AsyncIterator
 
 import anthropic
+import httpx2
 import pydantic
 
 from xiaobrain.config import Settings
@@ -71,6 +72,12 @@ class ClaudeLLM(LLM):
         # (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile).
         try:
             self.client = anthropic.AsyncAnthropic(**options)
+        except httpx2.InvalidURL:
+            # Not chained and not repeated: it may quote part of a password.
+            raise LLMError(
+                "The model client cannot use an address it was given. Check "
+                "`api_base`, ANTHROPIC_BASE_URL and the proxy variables (HTTPS_PROXY, ALL_PROXY)."
+            ) from None
         except anthropic.AnthropicError as error:
             raise LLMError(
                 f"Claude credentials could not be loaded: {error}"

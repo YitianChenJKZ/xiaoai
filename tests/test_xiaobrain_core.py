@@ -329,6 +329,9 @@ class SettingsTests(unittest.TestCase):
                         self.assertNotIn("Secret", loaded.admin_token_problem)
             # A whole number in JSON has one way to be written, and is a token.
             path = Path(tmp) / "xiaobrain.json"
+            for word in ("disabled", "Inactive"):
+                off = Settings(admin_token=word)
+                self.assertIn("reads as a switch", off.admin_token_problem)
             path.write_text('{"admin_token": 12345678}')
             loaded = Settings.load(path, env={})
             self.assertEqual(
@@ -365,6 +368,29 @@ class SettingsTests(unittest.TestCase):
                     self.assertIn(expected, message)
                     self.assertIn("quotes", message)
                     self.assertNotIn("Secret", message)
+            # Where the value ends up in a place of its own: a tag with a
+            # quote in it, a key that swallowed it, a tag that converts it.
+            for text in (
+                "password: !Don'tSecret\n",
+                "{password:Secret}\n",
+                "{password:Secret2024}\n",
+                "password: !!int Secret\n",
+                "password: !!bool Secret\n",
+                "password: !!timestamp Secret\n",
+                "api_base: [https://bob:Secret@gw.example/v1]\n",
+            ):
+                path.write_text(text, encoding="utf-8")
+                with self.subTest(text):
+                    with self.assertRaises(ValueError) as caught:
+                        Settings.load(path, env={})
+                    self.assertNotIn("secret", str(caught.exception).lower())
+            # Whatever the editor puts first in the file.
+            for coding in ("utf-8", "utf-8-sig", "utf-16"):
+                for text in ("password: home #Secret\n", "password: &Secret\n"):
+                    path.write_bytes(text.encode(coding))
+                    with self.subTest(text, coding=coding):
+                        with self.assertRaisesRegex(ValueError, "`password`"):
+                            Settings.load(path, env={})
             # What is not a secret is still shown, which is what helps.
             path.write_text("max_tokens: many\n")
             with self.assertRaisesRegex(ValueError, "got 'many'"):
@@ -381,11 +407,13 @@ class SettingsTests(unittest.TestCase):
             "http://[::1/v1",
             "https://gateway.example/v1\tpasted",
             "https://gate way.example/v1",
+            "http://bob:20#S3cretPw@gateway.example/v1",
+            "http://bob:20/S3cretPw@gateway.example/v1",
         ):
             with self.subTest(bad):
                 with self.assertRaises(ValueError) as caught:
                     Settings.load(env={"XIAOBRAIN_API_BASE": bad})
-                self.assertIn("api_base is not an address", str(caught.exception))
+                self.assertRegex(str(caught.exception), "api_base (is not|has an @)")
                 self.assertNotIn("S3cretPw", str(caught.exception))
         for fine in (
             "https://gateway.example/v1",
@@ -445,6 +473,7 @@ class SettingsTests(unittest.TestCase):
                 "keywords: [请问，请，帮我]\n",
                 "keywords: [请问, 请、帮我]\n",
                 "keywords:\n  - 请问\n  - 请，帮我\n",
+                "keywords: |\n  请问\n  请\n  帮我\n",
             ):
                 path.write_text("mode: keyword\n" + typed, encoding="utf-8")
                 with self.subTest(typed):
@@ -572,6 +601,18 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
                 yield delta
 
         return [piece async for piece in speech_chunks(gen())]
+
+    async def test_lettered_options_stay_whole(self):
+        text = "Which city?\nA. Paris\nB. London\nC. Rome"
+        for size in (1, 3, 6, len(text)):
+            deltas = [text[i : i + size] for i in range(0, len(text), size)]
+            pieces = await self.chunks(deltas)
+            with self.subTest(size=size, pieces=pieces):
+                self.assertEqual(
+                    "".join(pieces).replace("\n", ""), text.replace("\n", "")
+                )
+                self.assertNotIn("A.", [piece.strip() for piece in pieces])
+        self.assertEqual(for_speech("**1. 先烧水**"), "1，先烧水")
 
     async def test_speech_chunks(self):
         self.assertEqual(
@@ -1386,6 +1427,58 @@ class EngineTests(Base):
         self.assertEqual(await self.routed(keyword, kept, "请背一首古诗"), ROUTE_MODEL)
         self.assertEqual(await self.routed(keyword, kept, "再来一首"), ROUTE_NATIVE)
         self.assertEqual(await self.routed(keyword, kept, "请再来一个"), ROUTE_MODEL)
+        for text in ("请再来一首", "请下一首", "帮我换一首"):
+            await self.routed(keyword, kept, "请背一首古诗")
+            with self.subTest(text, mode="keyword"):
+                self.assertEqual(await self.routed(keyword, kept, text), ROUTE_MODEL)
+
+    async def test_only_a_piece_is_followed_by_another(self):
+        # A sum, a translation or an opinion is no story: "下一首" said after
+        # one, over music, has to skip the song.
+        engine, _, _, store = self.engine(continuous=False)
+        for text in (
+            "告诉我三加五等于几",
+            "帮我算一下三十五加六十七",
+            "帮我翻译一下苹果",
+            "解释一下什么是光合作用",
+            "这首诗是什么意思",
+            "说说你的看法",
+            "你会讲笑话吗",
+        ):
+            with self.subTest(text):
+                self.assertEqual(await self.routed(engine, store, text), ROUTE_MODEL)
+                self.assertEqual(
+                    await self.routed(engine, store, "下一首", True), ROUTE_NATIVE
+                )
+        for text in ("背一下静夜思", "给我们讲个故事", "来首诗", "tell me a joke"):
+            with self.subTest(text):
+                self.assertEqual(await self.routed(engine, store, text), ROUTE_MODEL)
+                self.assertEqual(
+                    await self.routed(engine, store, "下一首"), ROUTE_MODEL
+                )
+        # Named pieces are the model's also when the speaker plays a recording.
+        for text in (
+            "来个笑话",
+            "我想听个笑话",
+            "来个谜语",
+            "给宝宝讲个故事",
+            "再来一个笑话",
+            "换个笑话",
+        ):
+            with self.subTest(text, plays=True):
+                self.assertEqual(
+                    await self.routed(engine, store, text, True), ROUTE_MODEL
+                )
+
+    def test_marks_after_the_wake_word_or_a_keyword(self):
+        every, _, _, _ = self.engine()
+        for text in ("小爱同学！关灯", "小爱同学、关灯", "小爱同学……关灯"):
+            self.assertEqual(every.route(text), (ROUTE_NATIVE, "关灯"), text)
+        keyword, _, _, _ = self.engine(mode="keyword", keywords=["请", "帮我"])
+        for text in ("请。", "请？", "帮我……"):
+            self.assertEqual(keyword.route(text)[0], ROUTE_IGNORE, text)
+        self.assertEqual(keyword.route("请！关灯")[0], ROUTE_NATIVE)
+        self.assertEqual(keyword.route("请。今天星期几"), (ROUTE_MODEL, "今天星期几"))
 
     async def test_the_signal_can_be_switched_off(self):
         # It rests on how the history records what the speaker did, which has

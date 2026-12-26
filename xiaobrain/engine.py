@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any
 
 from xiaobrain.brain import Brain, PendingReply
-from xiaobrain.config import FOLLOW_UP, PIECES, TELLING, Settings
+from xiaobrain.config import FOLLOW_UP, PIECE_REQUEST, TELLING, Settings
 from xiaobrain.llm.base import LLMError, LLMRefused
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import Store
@@ -26,7 +26,9 @@ MUTE_SECONDS = 8.0
 #: the like ask it for more, whatever the built-in assistant makes of the words.
 FOLLOW_UP_SECONDS = 60.0
 #: Marks at the end of an utterance that say nothing about who it is for.
-END_MARKS = "，。！？,.!?～~ "
+END_MARKS = "，。！？,.!?～~… "
+#: The same between the wake word or a keyword and the rest.
+BREAKS = END_MARKS + "、：:；;"
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 ROUTE_MODEL = "model"
@@ -78,7 +80,7 @@ class Engine:
         # Wording that is for the model whatever the speaker went on to play.
         self._telling = re.compile(TELLING, re.IGNORECASE)
         self._follow_up = re.compile(FOLLOW_UP)
-        self._piece = re.compile(f"{TELLING}|{PIECES}", re.IGNORECASE)
+        self._piece = re.compile(PIECE_REQUEST, re.IGNORECASE)
         self._answer: asyncio.Task[None] | None = None
         #: Held while an utterance is being dealt with, so `idle` sees the answer
         #: it started and not the one it replaced.
@@ -100,29 +102,34 @@ class Engine:
     # --- routing --------------------------------------------------------
     def route(self, text: str) -> tuple[str, str]:
         """Decide who answers ``text``: the model, the built-in assistant, or nobody."""
+        route, query, _ = self._route(text)
+        return route, query
+
+    def _route(self, text: str) -> tuple[str, str, bool]:
+        """The route, the question, and whether it was addressed to the model."""
         settings = self.settings
         query = text.strip()
-        bare = query.strip("，。！？,.!? ")
+        bare = query.strip(BREAKS)
         if not bare or bare == settings.wake_word:
             # Also what our own wake-up command shows up as.
-            return ROUTE_IGNORE, ""
+            return ROUTE_IGNORE, "", False
         if query.startswith(settings.wake_word):
-            query = query[len(settings.wake_word) :].lstrip("，,。 ")
+            query = query[len(settings.wake_word) :].lstrip(BREAKS)
         if settings.mode == "keyword":
             lowered = query.lower()
             for keyword in sorted(settings.keywords, key=len, reverse=True):
                 if lowered.startswith(keyword.lower()):
-                    query = query[len(keyword) :].lstrip("，,：: ")
+                    query = query[len(keyword) :].lstrip(BREAKS)
                     break
             else:
-                return ROUTE_NATIVE, query
+                return ROUTE_NATIVE, query, False
             if not query:
-                return ROUTE_IGNORE, ""
+                return ROUTE_IGNORE, "", False
         plain = query.rstrip(END_MARKS)
         if any(pattern.search(plain) for pattern in self._native):
             # A device command stays one even after a polite keyword.
-            return ROUTE_NATIVE, query
-        return ROUTE_MODEL, query
+            return ROUTE_NATIVE, query, True
+        return ROUTE_MODEL, query, True
 
     # --- main loop ------------------------------------------------------
     async def run(self) -> None:
@@ -178,13 +185,12 @@ class Engine:
 
     async def handle(self, utterance: Utterance) -> None:
         async with self._handling:
-            route, query = self.route(utterance.text)
+            route, query, addressed = self._route(utterance.text)
             plain = query.rstrip(END_MARKS)
             why = ""
             more = (
                 # In keyword mode only what was addressed to the model.
-                (route == ROUTE_MODEL or self.settings.mode == "all")
-                and route != ROUTE_IGNORE
+                addressed
                 and bool(self._follow_up.search(plain))
                 and self._after_a_piece()
             )
