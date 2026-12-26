@@ -25,7 +25,7 @@ your home.
    stops the built-in assistant's answer, sends your question to the model
    together with your uploaded documents, long-term memory and the current
    conversation, and streams the reply.
-4. The reply is spoken by the speaker sentence by sentence. The microphone
+4. The reply is spoken by the speaker, in one go when it is short. The microphone
    re-opens afterwards, so you can keep talking without the wake word.
 5. Every exchange is logged. When a conversation goes quiet, the model distills
    it into long-term memories that are part of every later conversation.
@@ -243,6 +243,7 @@ The ones that matter most:
 | `native_patterns` | regular expressions for commands left to the speaker | device, media, alarm, weather phrases |
 | `native_actions` | leave wording that no pattern knows to the speaker when it has started to play something for it | `true` |
 | `continuous` | re-open the microphone after each answer | `true` |
+| `wake_via` | how: `action` (the wake-up action of the model), `command` (run the wake word), or `auto`; `xiaobrain check` tries both | `auto` |
 | `session_idle_minutes` | a pause this long ends a conversation | `10` |
 | `reply_timeout` | seconds to wait for the first words of a reply | `30` |
 | `timezone` | zone for the time the model sees | host zone |

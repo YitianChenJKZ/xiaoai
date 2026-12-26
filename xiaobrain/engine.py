@@ -12,14 +12,19 @@ from typing import Any
 from xiaobrain.brain import Brain, PendingReply
 from xiaobrain.config import FOLLOW_UP, PIECE_REQUEST, TELLING, Settings
 from xiaobrain.llm.base import LLMError, LLMRefused
-from xiaobrain.speaker.base import Speaker, Utterance
+from xiaobrain.speaker.base import Speaker, SpeakerError, Utterance
 from xiaobrain.store import Store
+from xiaobrain.text import said_by_then
 
 log = logging.getLogger("xiaobrain.engine")
 
 #: Sentences that queued up while the speaker was busy are spoken together, up
 #: to about this many characters, so the voice does not pause between each.
-MERGE_CHARS = 120
+MERGE_CHARS = 300
+#: How long the first words wait for the rest of the reply. Between two calls
+#: to the speaker there are seconds of silence, so a reply that is complete a
+#: moment later is better said in one go.
+GATHER_SECONDS = 2.5
 #: How long to keep silencing the built-in assistant while the model thinks.
 MUTE_SECONDS = 8.0
 #: For this long after the model told something on request, "another one" and
@@ -52,6 +57,23 @@ class _Outbox:
     def finish(self, error: BaseException | None = None) -> None:
         self._done, self._error = True, error
         self._event.set()
+
+    async def ready(self) -> None:
+        """Wait for the first text, or for the end without any."""
+        while not self._items and not self._done:
+            self._event.clear()
+            await self._event.wait()
+
+    async def gather(self, seconds: float) -> None:
+        """Wait until the reply is complete, or there is a full piece of it."""
+        deadline = time.monotonic() + seconds
+        while not self._done and sum(map(len, self._items)) < MERGE_CHARS:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self._event.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._event.wait(), left)
 
     async def take(self) -> str | None:
         """The next text to speak, or ``None`` when the reply is complete."""
@@ -222,7 +244,8 @@ class Engine:
                 route,
                 utterance.raw,
             )
-            log.info("Heard %r -> %s%s", utterance.text, route, why)
+            late = max(0.0, time.time() - utterance.ts_ms / 1000)
+            log.info("Heard %r -> %s%s (%.1f s old)", utterance.text, route, why, late)
             if route == ROUTE_IGNORE:
                 return
             # Anything a person says ends the answer in progress.
@@ -293,6 +316,7 @@ class Engine:
         stopped = False
         #: Set when xiaobrain is about to speak: the silencing has to end.
         ours = asyncio.Event()
+        began = time.monotonic()
         try:
             pending = self.brain.begin(query)
             producer = asyncio.create_task(self._produce(pending, outbox))
@@ -304,10 +328,14 @@ class Engine:
                     await self._quiet(mute, ours)
                     mute = None
                 spoken.append(text)
+                at = time.monotonic()
+                log.info("Speaking, %.1f s after hearing", at - began)
                 try:
                     said = await self.speaker.say(text)
                 except asyncio.CancelledError:
-                    raise  # talked over: part of this piece was heard
+                    # Talked over: only the first part of this was heard.
+                    spoken[-1] = said_by_then(text, time.monotonic() - at)
+                    raise
                 except Exception:
                     spoken.pop()  # the speaker never said it
                     raise
@@ -338,6 +366,9 @@ class Engine:
         except asyncio.CancelledError:
             stopped = self._cut_for_speaker
             raise
+        except SpeakerError as error:
+            self.last_error = str(error)
+            log.error("Could not answer %r: %s", query, error)
         except Exception as error:  # nothing here may end the listening loop
             self.last_error = str(error)
             log.exception("Could not answer %r", query)
@@ -366,13 +397,15 @@ class Engine:
             return await outbox.take()
         limit = self.settings.reply_timeout
         try:
-            return await asyncio.wait_for(outbox.take(), limit)
+            await asyncio.wait_for(outbox.ready(), limit)
         except TimeoutError:
             # The built-in answer was already cut off; do not leave the person
             # in silence while a provider retries or stalls.
             raise LLMError(
                 f"the model did not start answering within {limit:g} s"
             ) from None
+        await outbox.gather(GATHER_SECONDS)
+        return await outbox.take()
 
     async def _finish(
         self,

@@ -217,6 +217,17 @@ def speech_seconds(text: str) -> float:
     return cjk / 4.5 + other / 14.0
 
 
+def said_by_then(text: str, seconds: float) -> str:
+    """The sentences of ``text`` a voice had begun ``seconds`` after it was
+    told to say it: what the person who talked over it can have heard."""
+    said = ""
+    for sentence in re.findall(r"[^。！？!?\n]{0,400}(?:[。！？!?\n]+|$|(?=.))", text):
+        if said and speech_seconds(said) > seconds:
+            break
+        said += sentence
+    return said
+
+
 def estimate_tokens(text: str) -> int:
     """Cheap token estimate, good enough for budgeting uploaded documents."""
     # Counted run by run, without a list or a copy: this runs on megabytes.

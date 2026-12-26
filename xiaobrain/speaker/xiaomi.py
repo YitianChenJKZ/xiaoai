@@ -29,7 +29,7 @@ from miservice.miaccount import ACCOUNT_BASE, UA_OTP, parse_resp
 from yarl import URL
 
 from xiaobrain.config import Settings
-from xiaobrain.speaker.base import Speaker, Utterance
+from xiaobrain.speaker.base import Speaker, SpeakerError, Utterance
 from xiaobrain.text import for_speech, speech_seconds
 
 log = logging.getLogger("xiaobrain.speaker")
@@ -62,6 +62,29 @@ MIOT_ACTIONS = {
     "X10A": ("7-3", "7-4"),
 }
 DEFAULT_MIOT_ACTIONS = ("5-1", "5-5")
+#: The action that opens the microphone, as the mi-gpt project collected them
+#: from owners of each model (S12A is taken to be like S12). Running the wake
+#: word as a spoken command, the other way, is accepted by a real S12A and
+#: shows up in the history, but it stays silent and does not listen.
+WAKE_ACTIONS = {
+    "S12": "5-3",
+    "S12A": "5-3",
+    "LX06": "5-3",
+    "LX5A": "5-3",
+    "LX05A": "5-3",
+    "L06A": "5-2",
+    "LX01": "5-2",
+    "LX04": "5-2",
+    "L05B": "5-1",
+    "L05C": "5-1",
+    "L15A": "7-1",
+    "L17A": "7-1",
+    "X6A": "7-1",
+    "X08E": "7-1",
+    "X10A": "7-1",
+}
+#: A speaker that did not answer the cloud in time ("远程控制超时").
+DEVICE_TIMEOUT = "3012"
 #: During a long run of failed polls, try a renewal every this many failures.
 RENEW_EVERY = 20
 #: Models that ignore the cloud text-to-speech call and need the MIoT action.
@@ -84,10 +107,6 @@ _CODE_NOT_SENT = {
         "Wait an hour or so and try again from your home network"
     ),
 }
-
-
-class SpeakerError(Exception):
-    """The speaker cannot be reached or the Xiaomi login does not work."""
 
 
 class LoginRejected(SpeakerError):
@@ -1173,16 +1192,36 @@ class XiaomiSpeaker(Speaker):
             return False
         if self._tts_by_command:
             await self._action(self._actions[0], [text])
-        elif not await self.mina.text_to_speech(self.device_id, text):
-            raise SpeakerError("The speaker refused the text-to-speech request.")
+        else:
+            await self._speak(text)
         # There is no "finished speaking" signal: wait the estimated time, then
         # until the speaker reports it is idle.
         await asyncio.sleep(speech_seconds(text) * self.pace)
-        for _ in range(20):
+        for _ in range(60):
             if not await self.is_playing():
                 break
-            await asyncio.sleep(self.pace)
+            await asyncio.sleep(0.3 * self.pace)
         return True
+
+    async def _speak(self, text: str) -> None:
+        """The cloud text-to-speech call, once more when the speaker did not
+        answer the cloud in time (seen now and then on a real one)."""
+        for attempt in range(3):
+            try:
+                if await self.mina.text_to_speech(self.device_id, text):
+                    return
+            except Exception as error:
+                if DEVICE_TIMEOUT not in str(error):
+                    raise
+                log.info("The speaker did not answer in time; trying once more")
+                await asyncio.sleep(1.0 * self.pace)
+                if await self.is_playing():
+                    return  # it had heard after all; do not say it twice
+                continue
+            raise SpeakerError("The speaker refused the text-to-speech request.")
+        raise SpeakerError(
+            "The speaker does not answer Xiaomi's cloud; is its Wi-Fi all right?"
+        )
 
     async def is_playing(self) -> bool:
         try:
@@ -1193,15 +1232,26 @@ class XiaomiSpeaker(Speaker):
         return (status or {}).get("status") == 1
 
     async def interrupt(self) -> None:
-        if await self.is_playing():
-            try:
-                await self.mina.player_pause(self.device_id)
-            except Exception as error:
-                log.debug("Could not pause the speaker: %s", error)
+        # Without asking first whether it is playing: from a host far from
+        # China that question alone lets the built-in answer talk on.
+        try:
+            await self.mina.player_pause(self.device_id)
+        except Exception as error:
+            log.debug("Could not pause the speaker: %s", error)
 
-    async def wake(self) -> None:
-        # Running the wake word as a spoken command opens the microphone.
-        await self._action(self._actions[1], [self.settings.wake_word, 0])
+    @property
+    def wake_way(self) -> str:
+        """`action` or `command`, see `Settings.wake_via`."""
+        if self.settings.wake_via == "auto":
+            return "action" if self.hardware in WAKE_ACTIONS else "command"
+        return self.settings.wake_via
+
+    async def wake(self, way: str = "") -> None:
+        if (way or self.wake_way) == "action":
+            await self._action(WAKE_ACTIONS.get(self.hardware, "5-3"), [])
+        else:
+            # Runs the wake word as if someone had said it.
+            await self._action(self._actions[1], [self.settings.wake_word, 0])
 
     async def close(self) -> None:
         if self._own_session:

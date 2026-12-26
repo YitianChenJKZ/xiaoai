@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+class SpeakerError(Exception):
+    """The speaker cannot be reached or refused what was asked of it."""
+
+
 @dataclass(frozen=True)
 class Utterance:
     """Something a person said to the speaker."""

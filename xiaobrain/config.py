@@ -23,6 +23,7 @@ import yaml
 PROVIDERS = ("claude", "openai")
 MODES = ("all", "keyword")
 TTS_ROUTES = ("auto", "ubus", "command")
+WAKE_ROUTES = ("auto", "action", "command")
 
 DEFAULT_MODELS = {"claude": "claude-opus-5-6", "openai": "gpt-6.3-astra"}
 DEFAULT_NAMES = {"claude": "Claude", "openai": "ChatGPT"}
@@ -313,7 +314,10 @@ class Settings:
     device_name: str = ""
     #: How to make the speaker talk: ``ubus``, ``command`` (MIoT), or ``auto``.
     tts_via: str = "auto"
-    poll_interval: float = 1.0
+    #: How the microphone is re-opened: auto, action (the wake-up action of the
+    #: model) or command (the wake word, run as if it had been said).
+    wake_via: str = "auto"
+    poll_interval: float = 0.5
     wake_word: str = "小爱同学"
 
     # --- model ----------------------------------------------------------
@@ -388,6 +392,10 @@ class Settings:
         if self.tts_via not in TTS_ROUTES:
             raise ValueError(
                 f"tts_via must be one of {TTS_ROUTES}, got {self.tts_via!r}"
+            )
+        if self.wake_via not in WAKE_ROUTES:
+            raise ValueError(
+                f"wake_via must be one of {WAKE_ROUTES}, got {self.wake_via!r}"
             )
         if not self.model:
             self.model = DEFAULT_MODELS.get(self.provider, "")

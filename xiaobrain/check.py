@@ -3,8 +3,7 @@
 The service rests on a handful of things only a real speaker can confirm: that
 the cloud call makes it talk, that it reports when it is talking, that a pause
 silences the built-in assistant, that what people say shows up in the account's
-history within a second or two, and that the wake-up command re-opens the
-microphone. This walks through them and says plainly which hold.
+history within a second or two, and that the microphone can be re-opened. This walks through them and says plainly which hold.
 """
 
 from __future__ import annotations
@@ -23,6 +22,9 @@ from xiaobrain.speaker.xiaomi import XiaomiSpeaker
 TEST_SENTENCE = "你好，这是一次测试。如果你听到这句话，说明我可以通过音箱说话了。"
 ASK_FOR = "小爱同学，给我讲个故事"
 PLAIN_QUESTION = "小爱同学，今天星期几"
+WITHOUT_WAKE_WORD = "今天星期几"
+#: Seconds a person has to say it; the microphone closes sooner than that.
+FOLLOW_UP_WAIT = 15.0
 OK, WARN, FAIL = "ok", "check", "FAILED"
 
 
@@ -64,15 +66,6 @@ async def _status_timeline(
             break
         await asyncio.sleep(0.3 * pace)
     return started, stopped
-
-
-async def _wait_for_wake_record(speaker: XiaomiSpeaker, seconds: float) -> bool:
-    """Whether the wake-up command shows up in the history as the wake word."""
-    try:
-        heard = await asyncio.wait_for(speaker.listen(), seconds)
-    except TimeoutError:
-        return False
-    return heard.text.strip("，。！？,.!? ") == speaker.settings.wake_word
 
 
 async def _next_utterance(speaker: XiaomiSpeaker, seconds: float) -> Utterance | None:
@@ -183,6 +176,7 @@ async def run_check(
         asked = time.monotonic()
         heard = await asyncio.wait_for(listening, listen_seconds)
         waited = time.monotonic() - asked
+        late = max(0.0, time.time() - heard.ts_ms / 1000)
         kinds = [a.get("type") for a in heard.raw.get("answers") or []]
         # A request like this one may be answered with a recording, which
         # the history shows as an audio entry (see `native_action`).
@@ -190,7 +184,8 @@ async def run_check(
         report.result(
             OK,
             title,
-            f"heard {heard.text!r} after {waited:.1f} s; the built-in assistant "
+            f"heard {heard.text!r} after {waited:.1f} s, {late:.1f} s after "
+            "Xiaomi noted it down; the built-in assistant "
             f"answered {heard.native_answer[:40]!r} (answer types: {kinds}{did})",
         )
     except TimeoutError:
@@ -237,24 +232,46 @@ async def run_check(
         report.result(FAIL, title, str(error))
 
     # 5. Re-opening the microphone, which lets follow-ups skip the wake word.
+    # Only a person speaking into it shows that it is open.
     title = "Re-opening the microphone"
     report.step(5, total, title)
-    try:
-        await speaker.wake()
-        seen = await _wait_for_wake_record(speaker, 8.0 * max(pace, 0.05))
-        note = (
-            "its wake-up appeared in the history as the wake word, as expected"
-            if seen
-            else "the command was accepted; no wake-word entry appeared in the "
-            "history, which is fine"
+    plain: Utterance | None = None
+    problem = ""
+    ways = [speaker.wake_way]
+    ways.append("command" if ways[0] == "action" else "action")
+    if heard is None:
+        report.result(WARN, title, "skipped, because nothing was heard")
+        ways = []
+    for way in ways:
+        try:
+            await asyncio.sleep(3.0 * pace)
+            await speaker.wake(way)
+        except Exception as error:
+            problem = str(error)
+            report.note(f"{way}: {error}")
+            continue
+        out(
+            f'      Say this now, WITHOUT the wake word: "{WITHOUT_WAKE_WORD}" '
+            f"(waiting {FOLLOW_UP_WAIT:g} s; tried by {way})"
         )
-        report.result(OK, title, f"the speaker should have chimed just now; {note}")
-    except Exception as error:
+        plain = await _next_utterance(speaker, FOLLOW_UP_WAIT * max(pace, 0.05))
+        if plain is not None:
+            break
+    if plain is not None:
+        advice = "" if way == ways[0] else f" Set `wake_via: {way}` to use it."
+        report.result(
+            OK if way == ways[0] else WARN,
+            title,
+            f"it listened without the wake word (by {way}): heard "
+            f"{plain.text!r}.{advice}",
+        )
+    elif ways:
         report.result(
             WARN,
             title,
-            f"{error}. Follow-up questions will need the wake word; set "
-            "`continuous: false` to stop trying.",
+            f"nothing was heard without the wake word{f' ({problem})' * bool(problem)}. "
+            "Follow-up questions will need the wake word; set `continuous: false` "
+            "to stop trying.",
         )
 
     # 6. How the history records a plain question. What it shows the speaker
@@ -266,11 +283,12 @@ async def run_check(
         if heard is None:
             report.result(WARN, title, "skipped, because nothing was heard")
         else:
-            out(
-                f'      Say this to the speaker now: "{PLAIN_QUESTION}" '
-                f"(waiting up to {listen_seconds:g} s)"
-            )
-            plain = await _next_utterance(speaker, listen_seconds)
+            if plain is None:
+                out(
+                    f'      Say this to the speaker now: "{PLAIN_QUESTION}" '
+                    f"(waiting up to {listen_seconds:g} s)"
+                )
+                plain = await _next_utterance(speaker, listen_seconds)
             if plain is None:
                 report.result(WARN, title, "nothing was heard this time; not tried")
             else:

@@ -247,14 +247,16 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         heard_at = len(kinds) - 1 - kinds[::-1].index("heard")
         pause_at, tts_at = kinds.index("pause"), kinds.index("tts")
         self.assertLess(pause_at, tts_at)
-        self.assertEqual(cloud.actions[-1]["in"], ["小爱同学", 0])
-        self.assertEqual((cloud.actions[-1]["siid"], cloud.actions[-1]["aiid"]), (5, 5))
-        self.assertGreater(heard_at, tts_at)  # the wake-up is heard as "小爱同学"...
+        self.assertLess(heard_at, pause_at)
+        self.assertEqual(cloud.actions[-1]["in"], [])
+        self.assertEqual((cloud.actions[-1]["siid"], cloud.actions[-1]["aiid"]), (5, 3))
+        # The other way to wake it is heard as "小爱同学", which is not a question.
+        await home.speaker.wake("command")
         await home.until(
             lambda: home.store.recent_utterances()[-1]["route"] == "ignore",
             "the wake word to be ignored",
         )
-        self.assertEqual(len(server.requests), 1)  # ...and not sent to the model
+        self.assertEqual(len(server.requests), 1)
 
         body = server.requests[0].body
         self.assertEqual(body["model"], home.settings.model)
@@ -1658,6 +1660,55 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 2)
 
 
+class SpeakingOnARealSpeaker(unittest.IsolatedAsyncioTestCase):
+    """What the first evening with a real speaker showed."""
+
+    async def asyncSetUp(self) -> None:
+        isolate(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cloud = FakeMiCloud()
+        await self.cloud.start()
+        self.addAsyncCleanup(self.cloud.stop)
+        settings = Settings(
+            account=self.cloud.username, password=self.cloud.password, data_dir=tmp.name
+        )
+        self.speaker = XiaomiSpeaker(settings, session=self.cloud.session())
+        self.speaker.pace = 0.001
+        await self.speaker.start()
+        self.real = self.speaker.mina.text_to_speech
+
+    def answers(self, *outcomes):
+        """Let the speaker miss calls: "lost", or "late" (it speaks anyway)."""
+        todo = list(outcomes)
+
+        async def text_to_speech(device_id, text):
+            what = todo.pop(0) if todo else ""
+            if what != "lost":
+                await self.real(device_id, text)
+            if what:
+                raise Exception('ubus: {"msg":"远程控制超时","code":3012}')
+            return True
+
+        self.speaker.mina.text_to_speech = text_to_speech
+
+    async def test_a_call_the_speaker_missed_is_made_again(self):
+        self.answers("lost", "lost")
+        await self.speaker.say("你好")
+        self.assertEqual(self.cloud.spoken, ["你好"])
+
+    async def test_what_it_heard_after_all_is_not_said_twice(self):
+        self.cloud.seconds_per_char = 0.2
+        self.answers("late")
+        await self.speaker.say("你好你好")
+        self.assertEqual(self.cloud.spoken, ["你好你好"])
+
+    async def test_a_speaker_that_never_answers_is_said_in_one_line(self):
+        self.answers("lost", "lost", "lost")
+        with self.assertRaisesRegex(SpeakerError, "does not answer Xiaomi's cloud"):
+            await self.speaker.say("你好")
+
+
 class RecoveryTiming(unittest.IsolatedAsyncioTestCase):
     """How long the listener waits, with the values a real deployment uses."""
 
@@ -1913,7 +1964,8 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
         await self.server.start()
         self.addAsyncCleanup(self.server.stop)
 
-    async def check(self, person=None, listen_seconds=5.0, **options):
+    async def check(self, person=None, listen_seconds=5.0, mic="action", **options):
+        """``mic``: what opens this speaker's microphone, if anything does."""
         settings = Settings(
             **{
                 "account": self.cloud.username,
@@ -1933,7 +1985,8 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
 
         def out(text: str) -> None:
             lines.append(text)
-            if "Say this to the speaker now" in text and (say := next(said, None)):
+            asked = "Say this to the speaker now" in text or f"tried by {mic})" in text
+            if asked and (say := next(said, None)):
                 asyncio.get_running_loop().call_later(0.05, say)
 
         passed = await run_check(
@@ -1965,13 +2018,33 @@ class CheckCommand(unittest.IsolatedAsyncioTestCase):
             report,
         )
         self.assertIn("it stopped talking when paused", report)
-        self.assertIn("appeared in the history as the wake word", report)
+        self.assertIn(
+            "ok: it listened without the wake word (by action): heard '今天星期几'",
+            report,
+        )
+        self.assertEqual([a["aiid"] for a in self.cloud.actions], [3])
         self.assertIn("said '你好呀。'", report)
         self.assertIn("it would remember: ['主人对花生过敏']", report)
         kinds = [kind for kind, _ in self.cloud.events]
         self.assertIn("pause", kinds)
         self.assertIn("action", kinds)
         self.assertEqual(self.cloud.spoken[0][:6], "你好，这是一")
+
+    async def test_the_microphone_is_tried_both_ways(self):
+        person = [
+            lambda: self.cloud.hear("给我讲个故事", "从前有座山"),
+            lambda: self.cloud.hear("今天星期几", "今天是星期六"),
+        ]
+        for mic, expected in (
+            ("command", "Set `wake_via: command` to use it"),
+            ("nothing", "nothing was heard without the wake word"),
+        ):
+            with self.subTest(mic):
+                passed, report = await self.check(person=person, mic=mic)
+                self.assertTrue(passed, report)
+                self.assertIn(expected, report)
+                self.assertIn("heard '今天星期几', recorded as a spoken", report)
+        await self.check(person=person, mic="command", wake_via="command")
 
     async def test_a_client_name_xiaomi_has_withdrawn_is_explained(self):
         # Seen on a real speaker: the wake-up was refused with -127 because of

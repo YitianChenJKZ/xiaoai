@@ -18,12 +18,18 @@ from fakes.pdf import locked_pdf, tiny_pdf
 from xiaobrain.brain import Brain, MemoryEdit, MemoryUpdate
 from xiaobrain.config import Settings
 from xiaobrain.documents import NotADocument, TooMuchText, document_text
-from xiaobrain.engine import ROUTE_IGNORE, ROUTE_MODEL, ROUTE_NATIVE, Engine
+from xiaobrain.engine import ROUTE_IGNORE, ROUTE_MODEL, ROUTE_NATIVE, Engine, _Outbox
 from xiaobrain.llm.base import LLM, LLMError, LLMRefused
 from xiaobrain.prompt import build_messages, build_system
 from xiaobrain.speaker.base import Speaker, Utterance
 from xiaobrain.store import DocumentTooLarge, Store, now_ms
-from xiaobrain.text import estimate_tokens, for_speech, speech_chunks, speech_seconds
+from xiaobrain.text import (
+    estimate_tokens,
+    for_speech,
+    said_by_then,
+    speech_chunks,
+    speech_seconds,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -601,6 +607,29 @@ class TextTests(unittest.IsolatedAsyncioTestCase):
                 yield delta
 
         return [piece async for piece in speech_chunks(gen())]
+
+    def test_what_was_said_when_talked_over(self):
+        text = "天是蓝的。因为空气散射蓝光，红光穿过去了。你还想知道什么？"
+        self.assertEqual(said_by_then(text, 0.0), "天是蓝的。")
+        self.assertEqual(
+            said_by_then(text, 2.0), "天是蓝的。因为空气散射蓝光，红光穿过去了。"
+        )
+        self.assertEqual(said_by_then(text, 60.0), text)
+        self.assertEqual(said_by_then("no marks at all", 0.0), "no marks at all")
+
+    async def test_a_reply_that_is_soon_complete_is_one_piece(self):
+        # Between two calls to a real speaker there are seconds of silence.
+        outbox = _Outbox()
+        outbox.put("第一句。")
+        asyncio.get_running_loop().call_later(0.02, outbox.put, "第二句。")
+        asyncio.get_running_loop().call_later(0.04, outbox.finish)
+        await outbox.gather(5.0)
+        self.assertEqual(await outbox.take(), "第一句。第二句。")
+        # A slow one is begun with what there is.
+        slow = _Outbox()
+        slow.put("第一句。")
+        await slow.gather(0.02)
+        self.assertEqual(await slow.take(), "第一句。")
 
     async def test_lettered_options_stay_whole(self):
         text = "Which city?\nA. Paris\nB. London\nC. Rome"
