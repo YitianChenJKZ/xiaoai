@@ -7,9 +7,9 @@ tunnel.
 
 This template passes `cfn-lint`, and the repository's tests run its start-up
 script with stand-in commands (`tests/test_xiaobrain_deploy.py`). It has been
-deployed to one real AWS account with the script below, where a real speaker was
-answered from the server. Updating, a reboot and a replaced instance have only
-been tried with stand-ins.
+deployed to one real AWS account with the script below, and updated there, and a
+real speaker was answered from the server. A reboot and a replaced instance have
+only been tried with stand-ins.
 
 Expect roughly 7 to 10 USD a month: a `t4g.micro` instance, 12 GB of disk and
 the public IPv4 address AWS bills for. `t4g.nano` is cheaper and has enough
@@ -29,8 +29,17 @@ git clone -b claude/gracious-cannon-elja5p https://github.com/YitianChenJKZ/xiao
 ```
 
 Delete the uploaded file afterwards (`rm ~/mi.token`): it is a login to your
-Xiaomi account. To remove everything again, delete the stack `xiaobrain` in
-CloudFormation; the memory disk is kept as a snapshot.
+Xiaomi account. To remove everything again, or the old server after a move to
+another region (give the region it is in):
+
+```shell
+aws cloudformation delete-stack --region eu-west-1 --stack-name xiaobrain
+aws ecr delete-repository --region eu-west-1 --repository-name xiaobrain --force
+aws ssm delete-parameters --region eu-west-1 --names $(aws ssm get-parameters-by-path --region eu-west-1 --path /xiaobrain --query 'Parameters[].Name' --output text)
+```
+
+The last one removes the stored model key and Xiaomi login. The memory disk is
+kept as a snapshot in EC2, to be deleted there.
 
 Afterwards, `on-server` next to it runs xiaobrain's own commands on the server,
 for example to add a document or to turn the speaker down between answers:
