@@ -235,11 +235,28 @@ class FakeMiCloud:
         #: some data centres. A session says where it is with an ``X-Network``
         #: header: ``cloud.session(headers={"X-Network": "datacentre"})``.
         self.distrusted_networks: set[str] = set()
+        #: When set, a password login from a device that has not been verified
+        #: is asked for this code first, as Xiaomi does for a new device.
+        self.verification_code = ""
+        #: With a code: land on the "confirm your phone" page after it, which
+        #: has to be confirmed before the login goes on.
+        self.confirm_phone_page = False
+        #: How many text messages with a code were "sent".
+        self.codes_sent = 0
+        self._verified_devices: set[str] = set()
         self._runner: web.AppRunner | None = None
         self._sessions: list[aiohttp.ClientSession] = []
         self._routes = {
             ("GET", ACCOUNT, "/pass/serviceLogin"): self._service_login,
             ("POST", ACCOUNT, "/pass/serviceLoginAuth2"): self._password_login,
+            ("GET", ACCOUNT, "/fe/service/identity/authStart"): self._code_page,
+            ("GET", ACCOUNT, "/identity/list"): self._code_methods,
+            ("GET", ACCOUNT, "/identity/auth/verifyPhone"): self._code_page,
+            ("POST", ACCOUNT, "/identity/auth/sendPhoneTicket"): self._send_code,
+            ("POST", ACCOUNT, "/identity/auth/verifyPhone"): self._check_code,
+            ("GET", ACCOUNT, "/pass/verified"): self._verified,
+            ("GET", ACCOUNT, "/fe/service/verifyPhone"): self._code_page,
+            ("GET", ACCOUNT, "/pass/confirmed"): self._confirmed,
             ("GET", MINA, "/sts"): self._sts,
             ("GET", MIIO_STS, "/sts"): self._sts,
             ("GET", MINA, "/admin/v2/device_list"): self._mina_devices,
@@ -377,14 +394,67 @@ class FakeMiCloud:
         if sid not in STS_HOSTS or given != (self._sign, self.username, password_hash):
             self.events.append(("login-failed", sid))
             return _account_json(LOGIN_FAILED)
+        device = request.cookies.get("deviceId", "")
+        if self.verification_code and device not in self._verified_devices:
+            # The password is right, but this device is new to the account.
+            self.events.append(("code-wanted", sid))
+            start = f"/fe/service/identity/authStart?sid={sid}&context=fake-context"
+            return _account_json({"code": 0, "notificationUrl": start})
         pass_token = "V1:" + _token()
         self._logins.add((str(self.user_id), pass_token))
         self.password_logins += 1
         self.events.append(("login-password", sid))
-        self.login_device_ids.append(request.cookies.get("deviceId", ""))
+        self.login_device_ids.append(device)
         response = self._logged_in(sid, pass_token)
         # The account site also keeps the login in cookies. A client that kept
         # its HTTP session but dropped its token gets back in through these.
+        response.set_cookie("userId", str(self.user_id))
+        response.set_cookie("passToken", pass_token)
+        return response
+
+    # The verification code a new device is asked for, in the steps the client
+    # library takes: open the page, ask which way, have the code sent, send it
+    # back, follow where that leads, and ask to be logged in once more.
+    async def _code_page(self, request: web.Request) -> web.Response:
+        return _account_json({"code": 0})
+
+    async def _code_methods(self, request: web.Request) -> web.Response:
+        return _account_json({"code": 0, "flag": 4})  # 4: by text message
+
+    async def _send_code(self, request: web.Request) -> web.Response:
+        self.codes_sent += 1
+        self.events.append(("code-sent", "phone"))
+        return _account_json({"code": 0})
+
+    async def _check_code(self, request: web.Request) -> web.Response:
+        form = await request.post()
+        if not self.verification_code or form.get("ticket") != self.verification_code:
+            self.events.append(("code-wrong", str(form.get("ticket"))))
+            return _account_json({"code": 70014, "desc": "验证码错误"})
+        device = request.cookies.get("deviceId", "")
+        self.events.append(("code-accepted", device))
+        return _account_json({"code": 0, "location": f"/pass/verified?device={device}"})
+
+    async def _verified(self, request: web.Request) -> web.Response:
+        device = request.query.get("device", "")
+        if self.confirm_phone_page:
+            confirm = f"/pass/confirmed?device={device}"
+            page = URL("/fe/service/verifyPhone").with_query(confirmUrl=confirm)
+            raise web.HTTPFound(str(page))
+        return self._trust(device)
+
+    async def _confirmed(self, request: web.Request) -> web.Response:
+        self.events.append(("phone-confirmed", request.query.get("device", "")))
+        return self._trust(request.query.get("device", ""))
+
+    def _trust(self, device: str) -> web.Response:
+        """The device is known from now on, and the session is logged in."""
+        self._verified_devices.add(device)
+        pass_token = "V1:" + _token()
+        self._logins.add((str(self.user_id), pass_token))
+        self.password_logins += 1
+        self.login_device_ids.append(device)
+        response = web.Response(text="ok")
         response.set_cookie("userId", str(self.user_id))
         response.set_cookie("passToken", pass_token)
         return response

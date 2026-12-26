@@ -485,6 +485,11 @@ class XiaomiSpeaker(Speaker):
         reason = (
             getattr(account, "_login_error", None) or str(error) or type(error).__name__
         )
+        if "OTP verification failed" in str(reason):
+            return (
+                "Xiaomi did not accept the verification code. Run `xiaobrain "
+                "login` again; a new code is sent each time."
+            )
         return f"Xiaomi did not complete the login: {reason}."
 
     def _pick(self, devices: list[dict[str, Any]]) -> dict[str, Any]:

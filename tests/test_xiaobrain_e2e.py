@@ -835,8 +835,21 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
         await self.cloud.start()
         self.addAsyncCleanup(self.cloud.stop)
 
+        #: What the person types when asked for a verification code.
+        self.code = ""
+        self.asked: list[str] = []
+
+        async def typed(method):
+            self.asked.append(method)
+            return self.code
+
         def speaker(settings, interactive=False):
-            speaker = XiaomiSpeaker(settings, session=self.cloud.session())
+            # As the real factory: only `xiaobrain login` can ask for a code.
+            speaker = XiaomiSpeaker(
+                settings,
+                session=self.cloud.session(),
+                otp_callback=typed if interactive else None,
+            )
             speaker.pace = 0.01
             return speaker
 
@@ -846,6 +859,86 @@ class LoginCommand(unittest.IsolatedAsyncioTestCase):
 
     def settings(self, **options) -> Settings:
         return Settings(data_dir=self.tmp.name, poll_interval=0.02, **options)
+
+    def code_events(self) -> list[str]:
+        return [kind for kind, _ in self.cloud.events if kind.startswith("code")]
+
+    async def test_a_new_device_is_asked_for_a_code_once(self):
+        # What a first login usually looks like: the password is right, and
+        # Xiaomi texts a code because it has not seen this device before.
+        cloud = self.cloud
+        cloud.verification_code, self.code = "246810", " 246810\n"
+        owner = self.settings(account=cloud.username, password=cloud.password)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await cli.cmd_login(owner, export=False)
+        self.assertIn("Logged in.", out.getvalue())
+        self.assertEqual(self.asked, ["Phone"])
+        self.assertEqual(
+            self.code_events(), ["code-wanted", "code-sent", "code-accepted"]
+        )
+        token = json.loads((Path(self.tmp.name) / "mi.token").read_text())
+        self.assertTrue({"micoapi", "xiaomiio", "passToken"} <= set(token))
+        # From then on the device is known: neither logging in again nor an
+        # unattended run with the saved token has a code sent.
+        with contextlib.redirect_stdout(io.StringIO()):
+            await cli.cmd_login(owner, export=False)
+        cloud.expire_service_tokens()
+        await cli.cmd_say(self.settings(), "你好")
+        self.assertEqual(cloud.spoken, ["你好"])
+        self.assertEqual((cloud.codes_sent, self.asked), (1, ["Phone"]))
+
+    async def test_the_phone_confirmation_page_after_a_code_is_confirmed(self):
+        cloud = self.cloud
+        cloud.verification_code = self.code = "246810"
+        cloud.confirm_phone_page = True
+        owner = self.settings(account=cloud.username, password=cloud.password)
+        out = io.StringIO()
+        # The fake speaks plain HTTP, so the page the client lands on has an
+        # http address where the real one has https.
+        http = patch(
+            "xiaobrain.speaker.xiaomi.ACCOUNT_BASE", "http://account.xiaomi.com"
+        )
+        with http, contextlib.redirect_stdout(out):
+            await cli.cmd_login(owner, export=False)
+        self.assertIn("Logged in.", out.getvalue())
+        self.assertIn("phone-confirmed", [kind for kind, _ in cloud.events])
+        self.assertEqual(cloud.codes_sent, 1)
+
+    async def test_a_mistyped_code_says_so(self):
+        cloud = self.cloud
+        cloud.verification_code, self.code = "246810", "000000"
+        owner = self.settings(account=cloud.username, password=cloud.password)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SpeakerError) as failed:
+            await cli.cmd_login(owner, export=False)
+        self.assertIn("did not accept the verification code", str(failed.exception))
+        self.assertNotIn("Logged in", out.getvalue())
+        self.assertFalse((Path(self.tmp.name) / "mi.token").exists())
+        # Trying again sends a new code, and the right one gets in.
+        self.code = "246810"
+        with contextlib.redirect_stdout(out):
+            await cli.cmd_login(owner, export=False)
+        self.assertIn("Logged in.", out.getvalue())
+        self.assertEqual(cloud.codes_sent, 2)
+
+    async def test_an_unattended_host_never_has_a_code_sent(self):
+        # A cloud host with the account and password but no saved login is a
+        # new device. Nobody is there to read a text message, so none may be
+        # sent, however often the service tries.
+        cloud = self.cloud
+        cloud.verification_code = "246810"
+        host = XiaomiSpeaker(
+            self.settings(account=cloud.username, password=cloud.password),
+            session=cloud.session(),
+        )
+        for _ in range(3):
+            with self.assertRaises(SpeakerError) as failed:
+                await host.start()
+            self.assertIn("wants a verification code", str(failed.exception))
+            self.assertIn("xiaobrain login", str(failed.exception))
+        self.assertEqual(self.code_events(), ["code-wanted"])
+        self.assertEqual(cloud.codes_sent, 0)
 
     async def test_login_export_say_and_listen(self):
         cloud = self.cloud
